@@ -3,16 +3,13 @@ name = "noisejd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Noise JD — native Rust microphone denoiser (egui)"
+description = "Noise JD — native Rust microphone denoiser (Win32/GDI+)"
 
 [[bin]]
 name = "NoiseJD"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
-egui = "0.32"
-raw-window-handle = "0.6"
 tray-icon = "0.27"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
@@ -25,6 +22,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

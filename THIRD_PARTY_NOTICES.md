@@ -27,9 +27,9 @@ Noise JD embeds the DeepFilterNet3 speech-enhancement model through the
 - **tract** — © Sonos, Inc. MIT OR Apache-2.0.
   https://github.com/sonos/tract
 
-Other Rust dependencies (cpal, egui/eframe, tray-icon, resvg, ndarray, realfft,
-and their transitive crates) are used under the licenses recorded in
-`Cargo.lock`; their license texts ship with the crates.
+Other Rust dependencies (tray-icon, windows, deep-filter-rt, tract and their
+transitive crates) are used under the licenses recorded in `Cargo.lock`; their
+license texts ship with the crates.
 
 The Phosphor icon font is © Phosphor Icons, MIT licensed; its license is
 included next to the font asset in the source tree.

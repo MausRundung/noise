@@ -16,7 +16,7 @@
 //! latency bounded when the microphone and the cable run on different clocks.
 //!
 //! [`AudioHandle`] is the UI-facing side: a command channel to a control thread
-//! plus lock-free level meters, so the egui thread never touches a device.
+//! plus lock-free level meters, so the UI thread never touches a device.
 
 #![deny(unsafe_code)]
 

@@ -1,9 +1,8 @@
 //! Native Win32 shell: one window painted with GDI+, no GPU context.
 //!
-//! This is the same surface as the egui UI — title bar, suppression card,
-//! device rows, options and footer — drawn in the shared palette. It exists so
-//! the app needs no OpenGL driver threads; only the main thread, the tray
-//! inbox and the single WASAPI thread run in our process.
+//! Title bar, suppression card, device rows, options and footer drawn in the
+//! shared zinc/Segoe palette. With no OpenGL driver threads, only the main
+//! thread, the tray inbox and the single WASAPI thread run in our process.
 
 #![allow(unsafe_code)]
 
@@ -14,38 +13,38 @@ use std::time::{Duration, Instant};
 
 use noisejd_audio::{AudioHandle, Cleanup, StartConfig, Status};
 use noisejd_core::{APP_NAME, Settings};
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, InvalidateRect, SelectObject, HDC, PAINTSTRUCT, SRCCOPY,
+    EndPaint, GetDC, HDC, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Graphics::GdiPlus::{
-    GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromScan0, GdipCreateFont,
-    GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
-    GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
-    GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
+    FillModeAlternate, FontStyleRegular, GdipAddPathArc, GdipClosePathFigure,
+    GdipCreateBitmapFromScan0, GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC,
+    GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush,
+    GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
     GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI, GdipDrawLine, GdipDrawPath,
     GdipDrawString, GdipFillEllipse, GdipFillPath, GdipFillPolygon, GdipFillRectangle,
     GdipGraphicsClear, GdipMeasureString, GdipSetSmoothingMode, GdipSetStringFormatAlign,
     GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, FillModeAlternate, FontStyleRegular, GpBitmap, GpFont, GpFontFamily,
-    GpGraphics, GpImage, GpPath, GpPen, GpSolidFill, GpStringFormat, PointF, RectF,
-    SmoothingModeAntiAlias, StringAlignment, StringAlignmentCenter, StringAlignmentNear,
-    TextRenderingHintAntiAlias, UnitPixel,
+    GdiplusStartupInput, GpBitmap, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath, GpPen,
+    GpSolidFill, GpStringFormat, PointF, RectF, SmoothingModeAntiAlias, StringAlignment,
+    StringAlignmentCenter, StringAlignmentNear, TextRenderingHintAntiAlias, UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTCAPTION, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, IDC_ARROW, KillTimer, LoadCursorW,
+    LoadIconW, MSG, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_TIMER,
     WNDCLASSW, WS_POPUP, WS_VISIBLE,
 };
+use windows::core::{PCWSTR, w};
 
 use crate::{platform, tray};
 
@@ -56,7 +55,6 @@ const TITLEBAR_H: f32 = 44.0;
 const BG: u32 = 0xFF0A0A0B;
 const SURFACE: u32 = 0xFF141416;
 const SURFACE_HI: u32 = 0xFF1C1C20;
-const HOVER: u32 = 0xFF27272C;
 const BORDER: u32 = 0xFF2A2A2F;
 const INK: u32 = 0xFFF4F4F5;
 const MUTED: u32 = 0xFFA1A1AA;
@@ -74,13 +72,15 @@ const CLEANUP_CHOICES: [(Cleanup, &str); 3] = [
 ];
 
 const WM_WAKE: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ID: usize = 1;
 
 #[derive(Clone, Copy)]
 struct Fonts {
     regular: [*mut GpFont; 8],
     semibold: [*mut GpFont; 2],
-    format: *mut GpStringFormat,
+    format_near: *mut GpStringFormat,
+    format_center: *mut GpStringFormat,
 }
 
 const F_REGULAR: [f32; 8] = [9.0, 9.5, 10.0, 10.5, 11.5, 12.0, 12.5, 20.0];
@@ -100,14 +100,19 @@ impl Fonts {
             }
             GdipDeleteFontFamily(regular_family);
             GdipDeleteFontFamily(semibold_family);
-            let mut format = ptr::null_mut();
-            GdipCreateStringFormat(0, 0, &mut format);
-            GdipSetStringFormatAlign(format, StringAlignmentNear);
-            GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
+            let mut format_near = ptr::null_mut();
+            GdipCreateStringFormat(0, 0, &mut format_near);
+            GdipSetStringFormatAlign(format_near, StringAlignmentNear);
+            GdipSetStringFormatLineAlign(format_near, StringAlignmentCenter);
+            let mut format_center = ptr::null_mut();
+            GdipCreateStringFormat(0, 0, &mut format_center);
+            GdipSetStringFormatAlign(format_center, StringAlignmentCenter);
+            GdipSetStringFormatLineAlign(format_center, StringAlignmentCenter);
             Some(Self {
                 regular,
                 semibold,
-                format,
+                format_near,
+                format_center,
             })
         }
     }
@@ -183,6 +188,7 @@ pub struct Native {
     dropdown_open: bool,
     dropdown_rect: RectF,
     select_rect: RectF,
+    meter_rect: RectF,
     hover: Option<Hit>,
     cursor: POINT,
     hover_inside: bool,
@@ -220,6 +226,7 @@ impl Native {
             dropdown_open: false,
             dropdown_rect: RectF::default(),
             select_rect: RectF::default(),
+            meter_rect: RectF::default(),
             hover: None,
             cursor: POINT::default(),
             hover_inside: false,
@@ -253,7 +260,8 @@ impl Native {
                     for font in fonts.regular.iter().chain(fonts.semibold.iter()) {
                         GdipDeleteFont(*font);
                     }
-                    GdipDeleteStringFormat(fonts.format);
+                    GdipDeleteStringFormat(fonts.format_near);
+                    GdipDeleteStringFormat(fonts.format_center);
                 }
             }
             self.scale = scale;
@@ -271,6 +279,8 @@ impl Native {
             self.rebuild_labels();
             if let Some(error) = self.status.error.clone() {
                 self.toast(error, true);
+            } else {
+                self.repaint_soon();
             }
         }
     }
@@ -286,11 +296,7 @@ impl Native {
             .find(|device| device.name.to_ascii_lowercase().contains("cable output"))
             .map(|device| device.name.clone())
             .unwrap_or_else(|| "CABLE Output (VB-Audio Virtual Cable)".to_string());
-        self.mic_short = mic
-            .split(" (")
-            .next()
-            .unwrap_or("CABLE Output")
-            .to_string();
+        self.mic_short = mic.split(" (").next().unwrap_or("CABLE Output").to_string();
         self.mic_full = mic;
         self.input_options = options;
     }
@@ -413,6 +419,71 @@ impl Native {
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_ID, interval, None);
             }
+        } else if busy && (focused || self.hover_inside) {
+            // Animate the level meters at the fast cadence. A hidden or
+            // unfocused window parks on the slow timer.
+            self.animate_meters();
+        }
+    }
+
+    /// Repaints only the two meter tracks into a small off-screen bitmap and
+    /// blits it over the card. A full GDI+ pass would cost ~5x more at 10 fps.
+    fn animate_meters(&mut self) {
+        let area = self.meter_rect;
+        if area.Width < 1.0 || area.Height < 1.0 {
+            return;
+        }
+        let Some(fonts) = self.fonts else {
+            return;
+        };
+        let s = self.scale;
+        unsafe {
+            let dc = GetDC(Some(self.hwnd));
+            if dc.is_invalid() {
+                return;
+            }
+            let w = area.Width.round() as i32;
+            let h = area.Height.round() as i32;
+            let memory = CreateCompatibleDC(Some(dc));
+            let bitmap = CreateCompatibleBitmap(dc, w, h);
+            let previous = SelectObject(memory, bitmap.into());
+            let mut graphics = ptr::null_mut();
+            if GdipCreateFromHDC(memory, &mut graphics).ok().is_some() {
+                let canvas = Canvas::new(graphics, s, &fonts);
+                canvas.fill(rect(0.0, 0.0, w as f32, h as f32), SURFACE, 0.0);
+                self.paint_meter_segments(
+                    &canvas,
+                    0.0,
+                    0.0,
+                    w as f32,
+                    s,
+                    self.handle.input_level(),
+                );
+                self.paint_meter_segments(
+                    &canvas,
+                    0.0,
+                    22.0 * s,
+                    w as f32,
+                    s,
+                    self.handle.output_level(),
+                );
+                let _ = BitBlt(
+                    dc,
+                    area.X as i32,
+                    area.Y as i32,
+                    w,
+                    h,
+                    Some(memory),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+                GdipDeleteGraphics(graphics);
+            }
+            let _ = SelectObject(memory, previous);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memory);
+            ReleaseDC(Some(self.hwnd), dc);
         }
     }
 
@@ -528,7 +599,8 @@ impl Drop for Native {
                 for font in fonts.regular.iter().chain(fonts.semibold.iter()) {
                     GdipDeleteFont(*font);
                 }
-                GdipDeleteStringFormat(fonts.format);
+                GdipDeleteStringFormat(fonts.format_near);
+                GdipDeleteStringFormat(fonts.format_center);
             }
             if self.token != 0 {
                 GdiplusShutdown(self.token);
@@ -545,7 +617,9 @@ fn inside(rect: RectF, x: f32, y: f32) -> bool {
 fn copy_text(text: &str) {
     unsafe {
         use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
-        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        use windows::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
         if OpenClipboard(None).is_err() {
             return;
         }
@@ -567,15 +641,22 @@ fn copy_text(text: &str) {
 struct Canvas {
     graphics: *mut GpGraphics,
     scale: f32,
+    format_near: *mut GpStringFormat,
+    format_center: *mut GpStringFormat,
 }
 
 impl Canvas {
-    fn new(graphics: *mut GpGraphics, scale: f32) -> Self {
+    fn new(graphics: *mut GpGraphics, scale: f32, fonts: &Fonts) -> Self {
         unsafe {
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
             GdipSetTextRenderingHint(graphics, TextRenderingHintAntiAlias);
         }
-        Self { graphics, scale }
+        Self {
+            graphics,
+            scale,
+            format_near: fonts.format_near,
+            format_center: fonts.format_center,
+        }
     }
 
     fn fill(&self, rect: RectF, color: u32, radius: f32) {
@@ -605,7 +686,10 @@ impl Canvas {
     fn stroke(&self, rect: RectF, color: u32, radius: f32, width: f32) {
         unsafe {
             let mut pen: *mut GpPen = ptr::null_mut();
-            if GdipCreatePen1(color, width, UnitPixel, &mut pen).ok().is_none() {
+            if GdipCreatePen1(color, width, UnitPixel, &mut pen)
+                .ok()
+                .is_none()
+            {
                 return;
             }
             let path = round_path(rect, radius);
@@ -618,7 +702,10 @@ impl Canvas {
     fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: u32, width: f32) {
         unsafe {
             let mut pen: *mut GpPen = ptr::null_mut();
-            if GdipCreatePen1(color, width, UnitPixel, &mut pen).ok().is_some() {
+            if GdipCreatePen1(color, width, UnitPixel, &mut pen)
+                .ok()
+                .is_some()
+            {
                 GdipDrawLine(self.graphics, pen, x1, y1, x2, y2);
                 GdipDeletePen(pen);
             }
@@ -657,10 +744,7 @@ impl Canvas {
                     X: cx + 4.0,
                     Y: cy - 2.0,
                 },
-                PointF {
-                    X: cx,
-                    Y: cy + 3.0,
-                },
+                PointF { X: cx, Y: cy + 3.0 },
             ];
             GdipFillPolygon(
                 self.graphics,
@@ -685,12 +769,11 @@ impl Canvas {
         align: StringAlignment,
     ) {
         unsafe {
-            let mut format: *mut GpStringFormat = ptr::null_mut();
-            if GdipCreateStringFormat(0, 0, &mut format).ok().is_none() {
-                return;
-            }
-            GdipSetStringFormatAlign(format, align);
-            GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
+            let format = if align == StringAlignmentCenter {
+                self.format_center
+            } else {
+                self.format_near
+            };
             let mut brush: *mut GpSolidFill = ptr::null_mut();
             GdipCreateSolidFill(color, &mut brush);
             let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
@@ -710,17 +793,11 @@ impl Canvas {
                 brush as *mut _,
             );
             GdipDeleteBrush(brush as *mut _);
-            GdipDeleteStringFormat(format);
         }
     }
 
     fn measure(&self, text: &str, font: *mut GpFont) -> f32 {
         unsafe {
-            let mut format: *mut GpStringFormat = ptr::null_mut();
-            if GdipCreateStringFormat(0, 0, &mut format).ok().is_none() {
-                return 0.0;
-            }
-            GdipSetStringFormatAlign(format, StringAlignmentNear);
             let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
             let layout = RectF {
                 X: 0.0,
@@ -735,12 +812,11 @@ impl Canvas {
                 -1,
                 font,
                 &layout,
-                format,
+                self.format_near,
                 &mut bounds,
                 ptr::null_mut(),
                 ptr::null_mut(),
             );
-            GdipDeleteStringFormat(format);
             bounds.Width
         }
     }
@@ -753,15 +829,7 @@ unsafe fn round_path(rect: RectF, radius: f32) -> *mut GpPath {
         let r = radius.max(0.0);
         let d = r * 2.0;
         GdipAddPathArc(path, rect.X, rect.Y, d, d, 180.0, 90.0);
-        GdipAddPathArc(
-            path,
-            rect.X + rect.Width - d,
-            rect.Y,
-            d,
-            d,
-            270.0,
-            90.0,
-        );
+        GdipAddPathArc(path, rect.X + rect.Width - d, rect.Y, d, d, 270.0, 90.0);
         GdipAddPathArc(
             path,
             rect.X + rect.Width - d,
@@ -822,7 +890,7 @@ impl Native {
             }
             GdipGraphicsClear(graphics, BG);
         }
-        let canvas = Canvas::new(graphics, s);
+        let canvas = Canvas::new(graphics, s, &fonts);
 
         self.paint_titlebar(&canvas, &fonts, width, &mut layout);
         self.paint_card(&canvas, &fonts, width, s, &mut layout);
@@ -842,13 +910,7 @@ impl Native {
         }
     }
 
-    fn paint_titlebar(
-        &self,
-        canvas: &Canvas,
-        fonts: &Fonts,
-        width: f32,
-        layout: &mut Layout,
-    ) {
+    fn paint_titlebar(&self, canvas: &Canvas, fonts: &Fonts, width: f32, layout: &mut Layout) {
         let s = self.scale;
         let h = TITLEBAR_H * s;
         canvas.fill(rect(0.0, 0.0, width, h), BG, 0.0);
@@ -867,10 +929,7 @@ impl Native {
         );
 
         let mut x = width - 10.0 * s - 38.0 * s;
-        for (hit, label, danger) in [
-            (Hit::Close, true, true),
-            (Hit::Min, false, false),
-        ] {
+        for (hit, label, danger) in [(Hit::Close, true, true), (Hit::Min, false, false)] {
             let rect = rect(x, (h - 26.0 * s) / 2.0, 38.0 * s, 26.0 * s);
             let hovered = self.hover == Some(hit);
             if hovered {
@@ -878,11 +937,7 @@ impl Native {
                 canvas.fill(rect, fill, 4.0 * s);
             }
             let color = if hovered {
-                if danger {
-                    0xFF180505
-                } else {
-                    INK
-                }
+                if danger { 0xFF180505 } else { INK }
             } else {
                 MUTED
             };
@@ -1004,12 +1059,26 @@ impl Native {
             .iter()
             .position(|(level, _)| *level == self.settings.cleanup)
             .unwrap_or(1);
-        let seg = self.paint_segmented(canvas, fonts, right, y + 126.0 * s, s, &labels, current);
+        let hovered = match self.hover {
+            Some(Hit::Cleanup(index)) => Some(index),
+            _ => None,
+        };
+        let seg = self.paint_segmented(
+            canvas,
+            fonts,
+            right,
+            y + 126.0 * s,
+            s,
+            &labels,
+            current,
+            hovered,
+        );
         for (index, item) in seg.iter().enumerate() {
             layout.hit(Hit::Cleanup(index), *item);
         }
 
         let meter_y = y + 170.0 * s;
+        self.meter_rect = rect(left + 32.0 * s, meter_y, content_w - 32.0 * s, 34.0 * s);
         self.paint_meter(
             canvas,
             fonts,
@@ -1086,7 +1155,11 @@ impl Native {
         canvas.triangle(
             select.X + select.Width - 14.0 * s,
             select.Y + select.Height / 2.0,
-            MUTED,
+            if self.hover == Some(Hit::Select) {
+                INK
+            } else {
+                MUTED
+            },
         );
         layout.select_rect = select;
         layout.hit(Hit::Select, select);
@@ -1112,7 +1185,11 @@ impl Native {
             INK,
             StringAlignmentNear,
         );
-        let copy = rect(x + w - 40.0 * s, y, 40.0 * s, 26.0 * s);
+        let copy = rect(x + w - 46.0 * s, y, 46.0 * s, 26.0 * s);
+        let copy_hot = self.hover == Some(Hit::Copy);
+        if copy_hot {
+            canvas.fill(copy, SURFACE_HI, 6.0 * s);
+        }
         canvas.text(
             "Copy",
             copy.X,
@@ -1120,7 +1197,7 @@ impl Native {
             copy.Width,
             copy.Height,
             fonts.reg(6),
-            MUTED,
+            if copy_hot { INK } else { MUTED },
             StringAlignmentCenter,
         );
         layout.hit(Hit::Copy, copy);
@@ -1153,6 +1230,10 @@ impl Native {
             .iter()
             .position(|(samples, _)| *samples == self.settings.buffer_samples)
             .unwrap_or(1);
+        let hovered = match self.hover {
+            Some(Hit::Buffer(index)) => Some(index),
+            _ => None,
+        };
         let seg = self.paint_segmented(
             canvas,
             fonts,
@@ -1161,6 +1242,7 @@ impl Native {
             s,
             &labels,
             current,
+            hovered,
         );
         for (index, item) in seg.iter().enumerate() {
             layout.hit(Hit::Buffer(index), *item);
@@ -1177,7 +1259,16 @@ impl Native {
         );
         y += 26.0 * s + 10.0 * s;
 
-        let rescan = rect(x, y, self.button_width(canvas, fonts, "Rescan devices", 6) + 12.0 * s, 30.0 * s);
+        let rescan = rect(
+            x,
+            y,
+            self.button_width(canvas, fonts, "Rescan devices", 6) + 12.0 * s,
+            30.0 * s,
+        );
+        let rescan_hot = self.hover == Some(Hit::Rescan);
+        if rescan_hot {
+            canvas.fill(rescan, SURFACE_HI, 6.0 * s);
+        }
         canvas.text(
             "Rescan devices",
             rescan.X + 6.0 * s,
@@ -1185,7 +1276,7 @@ impl Native {
             rescan.Width - 12.0 * s,
             rescan.Height,
             fonts.reg(6),
-            if self.hover == Some(Hit::Rescan) { INK } else { MUTED },
+            if rescan_hot { INK } else { MUTED },
             StringAlignmentCenter,
         );
         layout.hit(Hit::Rescan, rescan);
@@ -1254,14 +1345,7 @@ impl Native {
         layout.hit(Hit::Autostart, switch_rect);
     }
 
-    fn paint_footer(
-        &self,
-        canvas: &Canvas,
-        fonts: &Fonts,
-        width: f32,
-        s: f32,
-        height: f32,
-    ) {
+    fn paint_footer(&self, canvas: &Canvas, fonts: &Fonts, width: f32, s: f32, height: f32) {
         let x = PAD * s;
         let w = width - 2.0 * PAD * s;
         let divider_y = height - 62.0 * s;
@@ -1288,24 +1372,12 @@ impl Native {
         );
     }
 
-    fn paint_toast(
-        &self,
-        canvas: &Canvas,
-        fonts: &Fonts,
-        width: f32,
-        height: f32,
-        s: f32,
-    ) {
+    fn paint_toast(&self, canvas: &Canvas, fonts: &Fonts, width: f32, height: f32, s: f32) {
         let Some(toast) = &self.toast else {
             return;
         };
         let text_w = canvas.measure(&toast.text, fonts.reg(4)) + 28.0 * s;
-        let rect = rect(
-            (width - text_w) / 2.0,
-            height - 52.0 * s,
-            text_w,
-            32.0 * s,
-        );
+        let rect = rect((width - text_w) / 2.0, height - 52.0 * s, text_w, 32.0 * s);
         canvas.fill(rect, SURFACE, 10.0 * s);
         canvas.stroke(rect, BORDER, 10.0 * s, 1.0 * s);
         canvas.text(
@@ -1357,7 +1429,14 @@ impl Native {
                 let cx = row.X + row.Width - 14.0 * s;
                 let cy = row.Y + row.Height / 2.0;
                 canvas.line(cx - 4.0 * s, cy, cx - 1.0 * s, cy + 3.0 * s, INK, 1.5 * s);
-                canvas.line(cx - 1.0 * s, cy + 3.0 * s, cx + 4.0 * s, cy - 3.0 * s, INK, 1.5 * s);
+                canvas.line(
+                    cx - 1.0 * s,
+                    cy + 3.0 * s,
+                    cx + 4.0 * s,
+                    cy - 3.0 * s,
+                    INK,
+                    1.5 * s,
+                );
             }
             layout.hit(Hit::SelectItem(index), row);
         }
@@ -1398,6 +1477,7 @@ impl Native {
         s: f32,
         labels: &[&str],
         current: usize,
+        hovered: Option<usize>,
     ) -> Vec<RectF> {
         let width = self.segmented_width(canvas, fonts, labels, s);
         let outer = rect(right - width, y, width, 26.0 * s);
@@ -1411,7 +1491,7 @@ impl Native {
             if index == current {
                 canvas.fill(item, SURFACE_HI, 4.0 * s);
             }
-            let color = if index == current || self.hover == Some(Hit::Cleanup(index)) {
+            let color = if index == current || hovered == Some(index) {
                 INK
             } else {
                 MUTED
@@ -1454,8 +1534,19 @@ impl Native {
             MUTED,
             StringAlignmentNear,
         );
-        let track_x = left + 32.0 * s;
-        let track_w = width - 32.0 * s;
+        self.paint_meter_segments(canvas, left + 32.0 * s, y, width - 32.0 * s, s, level);
+    }
+
+    fn paint_meter_segments(
+        &self,
+        canvas: &Canvas,
+        track_x: f32,
+        y: f32,
+        track_w: f32,
+        s: f32,
+        level: f32,
+    ) {
+        canvas.fill(rect(track_x, y, track_w, 10.0 * s), SURFACE, 0.0);
         let segments = 26;
         let gap = 2.0 * s;
         let seg_w = (track_w - gap * (segments - 1) as f32) / segments as f32;
@@ -1464,11 +1555,7 @@ impl Native {
             let x = track_x + index as f32 * (seg_w + gap);
             let segment = rect(x, y, seg_w, 10.0 * s);
             let color = if index < lit {
-                if index >= segments - 4 {
-                    AMBER
-                } else {
-                    GREEN
-                }
+                if index >= segments - 4 { AMBER } else { GREEN }
             } else {
                 SURFACE_HI
             };
@@ -1527,15 +1614,16 @@ fn paint_logo(
 fn scale_for(hwnd: HWND) -> f32 {
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
-        if dpi == 0 {
-            1.0
-        } else {
-            dpi as f32 / 96.0
-        }
+        if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     unsafe {
         if message == WM_NCCREATE {
             let create = &*(lparam.0 as *const CREATESTRUCTW);
@@ -1557,7 +1645,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lpar
                 let mut paint = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut paint);
                 let mut client = RECT::default();
-                GetClientRect(hwnd, &mut client);
+                let _ = GetClientRect(hwnd, &mut client);
                 let width = (client.right - client.left) as f32;
                 let height = (client.bottom - client.top) as f32;
                 let memory_dc = CreateCompatibleDC(Some(hdc));
@@ -1565,11 +1653,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lpar
                 let previous = SelectObject(memory_dc, bitmap.into());
                 app.ensure_fonts(scale_for(hwnd));
                 app.paint(memory_dc, width, height);
-                let _ = BitBlt(hdc, 0, 0, client.right, client.bottom, Some(memory_dc), 0, 0, SRCCOPY);
+                let _ = BitBlt(
+                    hdc,
+                    0,
+                    0,
+                    client.right,
+                    client.bottom,
+                    Some(memory_dc),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
                 let _ = SelectObject(memory_dc, previous);
                 let _ = DeleteObject(bitmap.into());
                 let _ = DeleteDC(memory_dc);
-                EndPaint(hwnd, &paint);
+                let _ = EndPaint(hwnd, &paint);
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -1584,8 +1682,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lpar
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                if !app.hover_inside {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut track);
+                }
                 app.hover_inside = true;
                 app.update_hover(x, y);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                app.hover_inside = false;
+                if app.hover.take().is_some() {
+                    app.repaint_soon();
+                }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -1645,10 +1759,13 @@ static REGISTER: Once = Once::new();
 
 fn register_class(instance: HINSTANCE) {
     REGISTER.call_once(|| unsafe {
+        // The exe's embedded group icon (resource id 1, see build.rs).
+        let icon = LoadIconW(Some(instance), PCWSTR(1 as *const u16)).unwrap_or_default();
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
+            hIcon: icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: w!("NoiseJD.Native"),
             ..Default::default()
@@ -1673,10 +1790,14 @@ pub fn run(audio_enabled: bool, start_hidden: bool) -> Result<(), String> {
         Some([x, y]) => (x as i32, y as i32),
         None => (100, 100),
     };
-    let style = if start_hidden { WS_POPUP } else { WS_POPUP | WS_VISIBLE };
+    let style = if start_hidden {
+        WS_POPUP
+    } else {
+        WS_POPUP | WS_VISIBLE
+    };
     let hwnd = unsafe {
         CreateWindowExW(
-            Default::default(),
+            WINDOW_EX_STYLE(0x0004_0000), // WS_EX_APPWINDOW
             w!("NoiseJD.Native"),
             w!("Noise JD"),
             style,
@@ -1727,4 +1848,3 @@ pub fn run(audio_enabled: bool, start_hidden: bool) -> Result<(), String> {
     drop(app);
     Ok(())
 }
-
