@@ -24,6 +24,8 @@ use crate::platform;
 
 static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Native-shell window that should repaint on wake (0 = egui shell).
+static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BYPASS_TOGGLED: AtomicBool = AtomicBool::new(false);
@@ -133,11 +135,31 @@ pub fn is_visible() -> bool {
 }
 
 fn wake() {
-    if is_visible() {
-        if let Some(ctx) = UI_CTX.get() {
-            ctx.request_repaint();
-        }
+    if !is_visible() {
+        return;
     }
+    let native = WAKE_HWND.load(Ordering::Relaxed);
+    if native != 0 {
+        unsafe {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+            const WM_WAKE: u32 = 0x8000 + 1;
+            let _ = PostMessageW(
+                Some(HWND(native as *mut core::ffi::c_void)),
+                WM_WAKE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        return;
+    }
+    if let Some(ctx) = UI_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+pub fn set_wake_hwnd(hwnd: isize) {
+    WAKE_HWND.store(hwnd, Ordering::Relaxed);
 }
 
 /// Window position remembered while parked.

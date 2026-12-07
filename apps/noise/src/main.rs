@@ -4,6 +4,7 @@
 
 mod app;
 mod brand;
+mod native;
 mod platform;
 mod theme;
 mod tray;
@@ -31,6 +32,8 @@ fn main() -> eframe::Result<()> {
     });
     // Verification hook: render the UI without touching a device.
     let audio_enabled = !args.iter().any(|arg| arg == "--no-audio");
+    // Native Win32/GDI+ shell (no GPU context, no per-stream threads).
+    let native_ui = args.iter().any(|arg| arg == "--native-ui");
 
     if args.iter().any(|arg| arg == "--list-devices") {
         for device in noisejd_audio::input_devices() {
@@ -50,6 +53,13 @@ fn main() -> eframe::Result<()> {
     };
     let _instance = instance;
     tray::start_show_listener();
+
+    if native_ui {
+        if let Err(error) = native::run(audio_enabled, start_hidden) {
+            eprintln!("[native] {error}");
+        }
+        return Ok(());
+    }
 
     let settings = Settings::load();
     let position = settings.window_pos;
