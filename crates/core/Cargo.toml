@@ -1,0 +1,10 @@
+[package]
+name = "noisejd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Noise JD — persisted settings and data locations"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

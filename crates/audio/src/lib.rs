@@ -1,0 +1,50 @@
+//! Noise JD audio engine: microphone -> DeepFilterNet3 -> virtual cable.
+//!
+//! The pipeline is fixed at the model's native format: **mono f32 at 48 kHz**
+//! in 10 ms frames (480 samples). Devices that open at another rate are
+//! converted with a streaming linear resampler, so any WASAPI endpoint works.
+//!
+//! ```text
+//! capture:  device format -> mono f32 -> 48 kHz -> 480-sample frame
+//!           -> [DeepFilterNet3 + cleanup | delayed dry] -> i16 -> ring
+//! render:   ring -> 48 kHz f32 -> device rate -> all channels
+//! ```
+//!
+//! A cpal `Stream` must be created, played and dropped on the same thread, so
+//! one plain `std` thread owns each direction and parks on a short tick until
+//! stopped. The two callbacks share a bounded sample ring; a drift guard keeps
+//! latency bounded when the microphone and the cable run on different clocks.
+//!
+//! [`AudioHandle`] is the UI-facing side: a command channel to a control thread
+//! plus lock-free level meters, so the egui thread never touches a device.
+
+#![deny(unsafe_code)]
+
+pub mod denoise;
+pub mod level;
+pub mod resample;
+pub mod ring;
+
+mod engine;
+mod rt;
+
+pub use denoise::{Denoiser, FRAME_SIZE};
+pub use engine::{AudioError, AudioHandle, DeviceInfo, StartConfig, Status};
+pub use level::LevelMeter;
+pub use noisejd_core::Cleanup;
+pub use ring::AudioRing;
+
+/// Capture endpoints, for `--list-devices`.
+pub fn input_devices() -> Vec<DeviceInfo> {
+    engine::inputs()
+}
+
+/// Render endpoints, for `--list-devices`.
+pub fn output_devices() -> Vec<DeviceInfo> {
+    engine::outputs()
+}
+
+/// Canonical internal rate: DeepFilterNet3 runs at 48 kHz mono.
+pub const RATE: u32 = 48_000;
+/// Canonical frame: 10 ms at [`RATE`].
+pub const FRAME: usize = FRAME_SIZE;

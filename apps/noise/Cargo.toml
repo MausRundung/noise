@@ -1,0 +1,35 @@
+[package]
+name = "noisejd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Noise JD — native Rust microphone denoiser (egui)"
+
+[[bin]]
+name = "NoiseJD"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.32"
+raw-window-handle = "0.6"
+tray-icon = "0.27"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.56"
+serde = { workspace = true }
+serde_json = { workspace = true }
+crossbeam-channel = "0.5"
+noisejd-core = { path = "../../crates/core" }
+noisejd-audio = { path = "../../crates/audio" }
+noisejd-brand = { path = "../../crates/brand" }
+
+[build-dependencies]
+winresource = "0.1"
+noisejd-brand = { path = "../../crates/brand" }
