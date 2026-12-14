@@ -7,6 +7,14 @@ mod platform;
 mod tray;
 
 fn main() {
+    // Must run before any window exists so the shell never bitmap-scales us.
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let start_hidden = args.iter().any(|arg| {
         matches!(

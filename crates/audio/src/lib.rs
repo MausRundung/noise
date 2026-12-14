@@ -1,12 +1,13 @@
-//! Noise JD audio engine: microphone -> DeepFilterNet3 -> virtual cable.
+//! Noise JD audio engine: microphone -> UL-UNAS -> virtual cable.
 //!
-//! The pipeline is fixed at the model's native format: **mono f32 at 48 kHz**
-//! in 10 ms frames (480 samples). Devices that open at another rate are
-//! converted with a streaming linear resampler, so any WASAPI endpoint works.
+//! The pipeline is fixed at 48 kHz mono in 10 ms frames (480 samples); the
+//! denoiser converts to its own 16 kHz, 16 ms operating rate internally.
+//! Devices that open at another rate are converted with a streaming linear
+//! resampler, so any WASAPI endpoint works.
 //!
 //! ```text
 //! capture:  device format -> mono f32 -> 48 kHz -> 480-sample frame
-//!           -> [DeepFilterNet3 + cleanup | delayed dry] -> i16 -> ring
+//!           -> [UL-UNAS + cleanup | dry] -> ring
 //! render:   ring -> 48 kHz f32 -> device rate -> all channels
 //! ```
 //!
@@ -44,7 +45,7 @@ pub fn output_devices() -> Vec<DeviceInfo> {
     engine::outputs()
 }
 
-/// Canonical internal rate: DeepFilterNet3 runs at 48 kHz mono.
+/// Canonical internal rate: the engine and the cable run at 48 kHz mono.
 pub const RATE: u32 = 48_000;
 /// Canonical frame: 10 ms at [`RATE`].
 pub const FRAME: usize = FRAME_SIZE;

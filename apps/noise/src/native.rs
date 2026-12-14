@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use noisejd_audio::{AudioHandle, Cleanup, StartConfig, Status};
 use noisejd_core::{APP_NAME, Settings};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, GetDC, HDC, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DC_BRUSH, DeleteDC,
+    DeleteObject, EndPaint, FillRect, GetDC, GetStockObject, HBRUSH, HDC, InvalidateRect,
+    PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, SetDCBrushColor,
 };
 use windows::Win32::Graphics::GdiPlus::{
     FillModeAlternate, FontStyleRegular, GdipAddPathArc, GdipClosePathFigure,
@@ -25,24 +26,25 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
     GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI, GdipDrawLine, GdipDrawPath,
     GdipDrawString, GdipFillEllipse, GdipFillPath, GdipFillPolygon, GdipFillRectangle,
-    GdipGraphicsClear, GdipMeasureString, GdipSetSmoothingMode, GdipSetStringFormatAlign,
-    GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, GpBitmap, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath, GpPen,
-    GpSolidFill, GpStringFormat, PointF, RectF, SmoothingModeAntiAlias, StringAlignment,
-    StringAlignmentCenter, StringAlignmentNear, TextRenderingHintAntiAlias, UnitPixel,
+    GdipGraphicsClear, GdipMeasureString, GdipSetInterpolationMode, GdipSetPixelOffsetMode,
+    GdipSetSmoothingMode, GdipSetStringFormatAlign, GdipSetStringFormatLineAlign,
+    GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap,
+    GpFont, GpFontFamily, GpGraphics, GpImage, GpPath, GpPen, GpSolidFill, GpStringFormat,
+    InterpolationModeHighQualityBicubic, PixelOffsetModeHighQuality, PointF, RectF,
+    SmoothingModeAntiAlias, StringAlignment, StringAlignmentCenter, StringAlignmentNear,
+    TextRenderingHintClearTypeGridFit, UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, IDC_ARROW, KillTimer, LoadCursorW,
-    LoadIconW, MSG, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_TIMER,
-    WNDCLASSW, WS_POPUP, WS_VISIBLE,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    HTCAPTION, HTCLIENT, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, MSG, PostQuitMessage,
+    RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -183,6 +185,9 @@ pub struct Native {
     autostart_on: bool,
     tray: Option<tray::Tray>,
     fonts: Option<Fonts>,
+    logo: *mut GpBitmap,
+    logo_pixels: Vec<u8>,
+    logo_px: i32,
     token: usize,
     hits: Vec<(Hit, RectF)>,
     dropdown_open: bool,
@@ -221,6 +226,9 @@ impl Native {
             autostart_on: platform::autostart_enabled(),
             tray: None,
             fonts: None,
+            logo: ptr::null_mut(),
+            logo_pixels: Vec::new(),
+            logo_px: 0,
             token: 0,
             hits: Vec::new(),
             dropdown_open: false,
@@ -263,11 +271,24 @@ impl Native {
                     GdipDeleteStringFormat(fonts.format_near);
                     GdipDeleteStringFormat(fonts.format_center);
                 }
+                if !self.logo.is_null() {
+                    GdipDisposeImage(self.logo as *mut GpImage);
+                    self.logo = ptr::null_mut();
+                    self.logo_pixels = Vec::new();
+                    self.logo_px = 0;
+                }
             }
             self.scale = scale;
         }
         if self.fonts.is_none() {
             self.fonts = unsafe { Fonts::new(scale) };
+        }
+        if self.logo.is_null() {
+            let px = (22.0 * scale).round().max(1.0) as i32;
+            let (pixels, bitmap) = unsafe { make_logo(px) };
+            self.logo = bitmap;
+            self.logo_pixels = pixels;
+            self.logo_px = px;
         }
     }
 
@@ -402,14 +423,15 @@ impl Native {
             self.save();
         }
 
-        let focused = self.is_foreground();
-        let busy = self.toast.is_some()
-            || self.status.running
-            || self.handle.input_level() > 0.001
-            || self.handle.output_level() > 0.001;
-        let interval = if self.toast.is_some() {
-            100
-        } else if busy && (focused || self.hover_inside) {
+        let visible = !self.hidden;
+        let live = self.handle.input_level() > 0.0005 || self.handle.output_level() > 0.0005;
+        eprintln!(
+            "[lv] in={:.6} out={:.6} live={live} anim={}",
+            self.handle.input_level(),
+            self.handle.output_level(),
+            self.meter_rect.Width
+        );
+        let interval = if self.toast.is_some() || (live && visible) {
             100
         } else {
             250
@@ -419,23 +441,20 @@ impl Native {
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_ID, interval, None);
             }
-        } else if busy && (focused || self.hover_inside) {
-            // Animate the level meters at the fast cadence. A hidden or
-            // unfocused window parks on the slow timer.
+        } else if live && visible {
+            // Signal present: refresh just the meter tracks at 10 fps.
             self.animate_meters();
         }
     }
 
     /// Repaints only the two meter tracks into a small off-screen bitmap and
-    /// blits it over the card. A full GDI+ pass would cost ~5x more at 10 fps.
+    /// blits it over the card. Plain GDI fills keep the 10 fps pass cheap; a
+    /// full GDI+ repaint costs several milliseconds.
     fn animate_meters(&mut self) {
         let area = self.meter_rect;
         if area.Width < 1.0 || area.Height < 1.0 {
             return;
         }
-        let Some(fonts) = self.fonts else {
-            return;
-        };
         let s = self.scale;
         unsafe {
             let dc = GetDC(Some(self.hwnd));
@@ -447,48 +466,33 @@ impl Native {
             let memory = CreateCompatibleDC(Some(dc));
             let bitmap = CreateCompatibleBitmap(dc, w, h);
             let previous = SelectObject(memory, bitmap.into());
-            let mut graphics = ptr::null_mut();
-            if GdipCreateFromHDC(memory, &mut graphics).ok().is_some() {
-                let canvas = Canvas::new(graphics, s, &fonts);
-                canvas.fill(rect(0.0, 0.0, w as f32, h as f32), SURFACE, 0.0);
-                self.paint_meter_segments(
-                    &canvas,
-                    0.0,
-                    0.0,
-                    w as f32,
-                    s,
-                    self.handle.input_level(),
-                );
-                self.paint_meter_segments(
-                    &canvas,
-                    0.0,
-                    22.0 * s,
-                    w as f32,
-                    s,
-                    self.handle.output_level(),
-                );
-                let _ = BitBlt(
-                    dc,
-                    area.X as i32,
-                    area.Y as i32,
-                    w,
-                    h,
-                    Some(memory),
-                    0,
-                    0,
-                    SRCCOPY,
-                );
-                GdipDeleteGraphics(graphics);
-            }
+            let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+            SetDCBrushColor(memory, colorref(SURFACE));
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            FillRect(memory, &full, brush);
+            meter_tracks(memory, brush, w, 0.0, s, self.handle.input_level());
+            meter_tracks(memory, brush, w, 22.0 * s, s, self.handle.output_level());
+            let _ = BitBlt(
+                dc,
+                area.X as i32,
+                area.Y as i32,
+                w,
+                h,
+                Some(memory),
+                0,
+                0,
+                SRCCOPY,
+            );
             let _ = SelectObject(memory, previous);
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(memory);
             ReleaseDC(Some(self.hwnd), dc);
         }
-    }
-
-    fn is_foreground(&self) -> bool {
-        unsafe { GetForegroundWindow() == self.hwnd }
     }
 
     fn update_hover(&mut self, x: f32, y: f32) {
@@ -602,6 +606,9 @@ impl Drop for Native {
                 GdipDeleteStringFormat(fonts.format_near);
                 GdipDeleteStringFormat(fonts.format_center);
             }
+            if !self.logo.is_null() {
+                GdipDisposeImage(self.logo as *mut GpImage);
+            }
             if self.token != 0 {
                 GdiplusShutdown(self.token);
             }
@@ -649,7 +656,7 @@ impl Canvas {
     fn new(graphics: *mut GpGraphics, scale: f32, fonts: &Fonts) -> Self {
         unsafe {
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-            GdipSetTextRenderingHint(graphics, TextRenderingHintAntiAlias);
+            GdipSetTextRenderingHint(graphics, TextRenderingHintClearTypeGridFit);
         }
         Self {
             graphics,
@@ -915,8 +922,15 @@ impl Native {
         let h = TITLEBAR_H * s;
         canvas.fill(rect(0.0, 0.0, width, h), BG, 0.0);
 
-        let (rgba, iw, ih) = noisejd_brand::rgba(64);
-        paint_logo(canvas.graphics, 10.0 * s, 11.0 * s, 22.0 * s, &rgba, iw, ih);
+        if !self.logo.is_null() {
+            paint_logo(
+                canvas.graphics,
+                10.0 * s,
+                11.0 * s,
+                self.logo_px as f32,
+                self.logo,
+            );
+        }
         canvas.text(
             APP_NAME,
             41.0 * s,
@@ -1016,7 +1030,7 @@ impl Native {
             "The microphone passes through untouched.".to_string()
         } else {
             format!(
-                "DeepFilterNet3 · 48 kHz · {:.0} ms → {}",
+                "UL-UNAS · 16 kHz · {:.0} ms → {}",
                 self.settings.buffer_ms(),
                 self.mic_short
             )
@@ -1351,7 +1365,7 @@ impl Native {
         let divider_y = height - 62.0 * s;
         canvas.line(x, divider_y, x + w, divider_y, BORDER, 1.0 * s);
         canvas.text(
-            "DeepFilterNet3 model · Rikorose",
+            "UL-UNAS model · Nanjing University",
             x,
             divider_y + 8.0 * s,
             w - 80.0 * s,
@@ -1568,19 +1582,15 @@ impl Native {
     }
 }
 
-fn paint_logo(
-    graphics: *mut GpGraphics,
-    x: f32,
-    y: f32,
-    size: f32,
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-) {
+/// Rasterises the brand logo at exactly `px` pixels for crisp 1:1 drawing.
+/// GDI+ keeps referencing the returned buffer, so the caller must keep it
+/// alive for as long as the bitmap.
+unsafe fn make_logo(px: i32) -> (Vec<u8>, *mut GpBitmap) {
     unsafe {
+        let (rgba, width, height) = noisejd_brand::rgba(px.max(1) as usize);
         // GDI+ expects BGRA bytes for PixelFormat32bppARGB; the brand crate
         // returns RGBA.
-        let mut bgra = rgba.to_vec();
+        let mut bgra = rgba;
         for pixel in bgra.chunks_exact_mut(4) {
             pixel.swap(0, 2);
         }
@@ -1597,17 +1607,55 @@ fn paint_logo(
         .ok()
         .is_none()
         {
-            return;
+            return (Vec::new(), ptr::null_mut());
         }
+        (bgra, bitmap)
+    }
+}
+
+fn paint_logo(graphics: *mut GpGraphics, x: f32, y: f32, size: f32, bitmap: *mut GpBitmap) {
+    unsafe {
+        GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+        GdipSetPixelOffsetMode(graphics, PixelOffsetModeHighQuality);
         GdipDrawImageRectI(
             graphics,
             bitmap as *mut GpImage,
-            x as i32,
-            y as i32,
-            size as i32,
-            size as i32,
+            x.round() as i32,
+            y.round() as i32,
+            size.round() as i32,
+            size.round() as i32,
         );
-        GdipDisposeImage(bitmap as *mut GpImage);
+    }
+}
+
+fn colorref(argb: u32) -> COLORREF {
+    COLORREF(((argb & 0xFF) << 16) | (argb & 0x00FF_00) | ((argb >> 16) & 0xFF))
+}
+
+/// Draws both rows of one meter track with plain GDI fills into `hdc`.
+unsafe fn meter_tracks(hdc: HDC, brush: HBRUSH, width: i32, y: f32, s: f32, level: f32) {
+    unsafe {
+        let segments = 26;
+        let gap = 2.0 * s;
+        let track_w = width as f32;
+        let seg_w = (track_w - gap * (segments - 1) as f32) / segments as f32;
+        let lit = (level.clamp(0.0, 1.0).sqrt() * segments as f32).round() as usize;
+        for index in 0..segments {
+            let x = index as f32 * (seg_w + gap);
+            let color = if index < lit {
+                if index >= segments - 4 { AMBER } else { GREEN }
+            } else {
+                SURFACE_HI
+            };
+            SetDCBrushColor(hdc, colorref(color));
+            let segment = RECT {
+                left: x.round() as i32,
+                top: y.round() as i32,
+                right: (x + seg_w).round() as i32,
+                bottom: (y + 10.0 * s).round() as i32,
+            };
+            FillRect(hdc, &segment, brush);
+        }
     }
 }
 

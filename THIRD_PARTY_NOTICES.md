@@ -16,18 +16,19 @@ Noise JD's virtual microphone is the **VB-CABLE** audio driver by
 
 ## Speech enhancement
 
-Noise JD embeds the DeepFilterNet3 speech-enhancement model through the
-`deep-filter-rt` crate and runs it with the `tract` inference engine.
+Noise JD embeds the UL-UNAS speech-enhancement model (MIT licence) and runs it
+through the pure-Rust `tract` inference engine.
 
-- **DeepFilterNet / DeepFilterNet3** — © 2021 Rikorose and contributors.
-  Licensed under MIT OR Apache-2.0.
-  https://github.com/Rikorose/DeepFilterNet
-- **deep-filter-rt** — MIT OR Apache-2.0.
-  https://crates.io/crates/deep-filter-rt
-- **tract** — © Sonos, Inc. MIT OR Apache-2.0.
+- **UL-UNAS** — © 2026 Xiaobin Rong, Leyan Yang, Dahan Wang, Yuxiang Hu,
+  Changbao Zhu, Kai Chen, Jing Lu (Nanjing University / Horizon Robotics).
+  IEEE TASLP 2026. MIT licence. https://github.com/Xiaobin-Rong/ul-unas
+  The baked-in model file is `ulunas_stream_simple.onnx` from that repository
+  (trained on DNS3), used unmodified; its licence text ships next to the model
+  in the source tree.
+- **tract** — © Sonos, Inc. and contributors. Apache-2.0 / MIT.
   https://github.com/sonos/tract
 
-Other Rust dependencies (tray-icon, windows, deep-filter-rt, tract and their
+Other Rust dependencies (tract, realfft, windows, tray-icon and their
 transitive crates) are used under the licenses recorded in `Cargo.lock`; their
 license texts ship with the crates.
 

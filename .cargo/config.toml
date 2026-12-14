@@ -1,5 +1,5 @@
 [build]
 # Ryzen 2700X / any AVX2 CPU (Intel Haswell 2013+, AMD Excavator, Zen).
-# The model's convolutions and the FFT use AVX2/FMA through tract; the default
-# SSE2 codegen costs about twice the CPU for the same audio.
+# RNNoise itself autovectorizes and its FFT picks AVX at runtime; the default
+# SSE2 codegen still costs about twice the CPU for the same audio.
 rustflags = ["-C", "target-cpu=x86-64-v3"]

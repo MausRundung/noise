@@ -1,2 +1,7 @@
 /target
 /dist
+
+# Local debug captures and test audio
+/*.png
+/*.wav
+/*.log

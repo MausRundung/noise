@@ -25,8 +25,16 @@ use crate::{FRAME, RATE};
 
 use backend::Streams;
 
-/// Ring depth above which one sample per render call is discarded (clock drift).
-const HIGH_WATER: usize = RATE as usize / 16;
+/// Audio kept in the ring between capture and render (20 ms). The microphone
+/// and the virtual cable run on separate clocks and deliver in independent
+/// packets; without this margin, any phase slip between the two packet trains
+/// reaches the cable as a dropped packet — an audible gap every time the two
+/// clocks beat.
+const TARGET_DEPTH: usize = RATE as usize / 50;
+
+/// Depth error around [`TARGET_DEPTH`] tolerated before one sample is slipped
+/// in or out to follow the clock difference (10 ms).
+const DEPTH_BAND: usize = RATE as usize / 100;
 
 /// Errors from the audio engine.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -246,6 +254,13 @@ fn control_loop(
     let mut streams = start_now
         .then(|| start_streams(&shared, initial))
         .flatten();
+    let mut diag_log = open_diag_log();
+    if let Some(live) = &streams {
+        diag_line(&mut diag_log, &format!("open: {}", live.summary));
+    }
+    let mut last_flush = std::time::Instant::now();
+    let mut last_under = 0u64;
+    let mut last_drop = 0u64;
 
     loop {
         let mut shutdown = false;
@@ -254,6 +269,9 @@ fn control_loop(
                 Ok(Command::Start(config)) => {
                     drop(streams.take());
                     streams = start_streams(&shared, config);
+                    if let Some(live) = &streams {
+                        diag_line(&mut diag_log, &format!("open: {}", live.summary));
+                    }
                 }
                 Ok(Command::Stop) => {
                     drop(streams.take());
@@ -293,7 +311,94 @@ fn control_loop(
             }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
+
+        if last_flush.elapsed() >= Duration::from_secs(1) {
+            if let Some(live) = streams.as_mut() {
+                flush_diag(
+                    &mut diag_log,
+                    &mut last_under,
+                    &mut last_drop,
+                    &shared,
+                    live,
+                );
+            }
+            last_flush = std::time::Instant::now();
+        }
     }
+}
+
+/// Opens `%APPDATA%\NoiseJD\audio-diag.log` when `NOISEJD_AUDIO_DIAG` is set.
+fn open_diag_log() -> Option<std::fs::File> {
+    std::env::var_os("NOISEJD_AUDIO_DIAG")?;
+    let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("NoiseJD");
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("audio-diag.log"))
+        .ok()
+}
+
+fn diag_line(file: &mut Option<std::fs::File>, line: &str) {
+    use std::io::Write;
+    if let Some(file) = file {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
+}
+
+fn flush_diag(
+    file: &mut Option<std::fs::File>,
+    last_under: &mut u64,
+    last_drop: &mut u64,
+    shared: &Arc<Shared>,
+    live: &mut backend::Streams,
+) {
+    let underruns = shared.underruns.load(Ordering::Relaxed);
+    let dropped = shared.ring.dropped();
+    if file.is_some() {
+        let d = &live.diag;
+        let vad = if d.vad_n > 0 {
+            d.vad_sum / d.vad_n as f64
+        } else {
+            0.0
+        };
+        let ring_min = if d.ring_min == usize::MAX {
+            0
+        } else {
+            d.ring_min
+        };
+        let padding_min = if d.padding_min == usize::MAX {
+            0
+        } else {
+            d.padding_min
+        };
+        diag_line(
+            file,
+            &format!(
+                "wake={} cap_pkts={} cap_frames={} rend_calls={} rend_frames={} ring_min={} ring_max={} ring_end={} pad_min={padding_min} starved+={} underruns+={} dropped+={} pump_max_us={} vad_avg={vad:.2} frames={} gate_min={:.3} makeup={:.3} silent={}",
+                d.wakeups,
+                d.cap_packets,
+                d.cap_frames,
+                d.rend_calls,
+                d.rend_frames,
+                ring_min,
+                d.ring_max,
+                d.ring_last,
+                d.starved,
+                underruns - *last_under,
+                dropped - *last_drop,
+                d.pump_max_us,
+                d.vad_n,
+                d.gate_min,
+                d.makeup,
+                d.silent,
+            ),
+        );
+    }
+    *last_under = underruns;
+    *last_drop = dropped;
+    live.diag.reset();
 }
 
 fn refresh(shared: &Arc<Shared>) {
@@ -745,8 +850,10 @@ mod backend {
         }
 
         /// Appends every queued microphone packet to `mono` (48 kHz handled by
-        /// the caller's resampler).
-        fn read(&self, mono: &mut Vec<f32>) -> Result<(), AudioError> {
+        /// the caller's resampler). Returns packet and sample counts.
+        fn read(&self, mono: &mut Vec<f32>) -> Result<(u32, u32), AudioError> {
+            let mut packets = 0u32;
+            let mut total = 0u32;
             loop {
                 let mut data: *mut u8 = ptr::null_mut();
                 let mut frames = 0u32;
@@ -763,8 +870,10 @@ mod backend {
                 }
                 unsafe { self.capture.ReleaseBuffer(frames) }
                     .map_err(|error| stream_error("capture release", error))?;
+                packets += 1;
+                total += frames;
             }
-            Ok(())
+            Ok((packets, total))
         }
     }
 
@@ -843,29 +952,96 @@ mod backend {
             }
         }
 
-        /// Writes whatever the cable can take right now.
+        /// Writes whatever the cable can take right now; returns frames written.
         fn write(
             &self,
             render_state: &mut RenderState,
             shared: &Arc<Shared>,
             scratch: &mut Vec<f32>,
-        ) -> Result<(), AudioError> {
+            diag: &mut Diag,
+        ) -> Result<u32, AudioError> {
             let padding = unsafe { self._client.GetCurrentPadding() }
                 .map_err(|error| stream_error("render padding", error))?;
-            let available = self.buffer_frames.saturating_sub(padding);
+            let padding = padding as usize;
+            diag.padding_min = diag.padding_min.min(padding);
+            if padding == 0 {
+                // The cable's own buffer was empty: it has already inserted
+                // silence. Distinct from an underrun of our ring.
+                diag.starved += 1;
+            }
+            let available = self.buffer_frames.saturating_sub(padding as u32);
             if available == 0 {
-                return Ok(());
+                return Ok(0);
             }
             let data = unsafe { self.render.GetBuffer(available) }
                 .map_err(|error| stream_error("render buffer", error))?;
             if data.is_null() {
-                return Ok(());
+                return Ok(0);
             }
-            render_state.fill(available as usize, shared, scratch);
+            render_state.fill(available as usize, shared, scratch, diag);
             self.mix
                 .write_interleaved(data, available as usize, scratch);
             unsafe { self.render.ReleaseBuffer(available, 0) }
-                .map_err(|error| stream_error("render release", error))
+                .map_err(|error| stream_error("render release", error))?;
+            Ok(available)
+        }
+    }
+
+    /// Per-second engine counters, flushed by the control loop only when
+    /// `NOISEJD_AUDIO_DIAG` is set. All fields are updated on the one audio
+    /// thread, so plain integers are enough.
+    #[derive(Debug)]
+    pub struct Diag {
+        pub wakeups: u64,
+        pub cap_packets: u64,
+        pub cap_frames: u64,
+        pub rend_calls: u64,
+        pub rend_frames: u64,
+        pub pump_max_us: u64,
+        pub ring_min: usize,
+        pub ring_max: usize,
+        pub ring_last: usize,
+        pub padding_min: usize,
+        pub starved: u64,
+        pub vad_sum: f64,
+        pub vad_n: u64,
+        pub gate_min: f32,
+        pub makeup: f32,
+        pub silent: u64,
+    }
+
+    impl Default for Diag {
+        fn default() -> Self {
+            Self {
+                wakeups: 0,
+                cap_packets: 0,
+                cap_frames: 0,
+                rend_calls: 0,
+                rend_frames: 0,
+                pump_max_us: 0,
+                ring_min: usize::MAX,
+                ring_max: 0,
+                ring_last: 0,
+                padding_min: usize::MAX,
+                starved: 0,
+                vad_sum: 0.0,
+                vad_n: 0,
+                gate_min: 1.0,
+                makeup: 1.0,
+                silent: 0,
+            }
+        }
+    }
+
+    impl Diag {
+        pub fn reset(&mut self) {
+            *self = Self::default();
+        }
+
+        fn ring(&mut self, depth: usize) {
+            self.ring_min = self.ring_min.min(depth);
+            self.ring_max = self.ring_max.max(depth);
+            self.ring_last = depth;
         }
     }
 
@@ -877,6 +1053,8 @@ mod backend {
         mono: Vec<f32>,
         interleaved: Vec<f32>,
         pub config: StartConfig,
+        pub diag: Diag,
+        pub summary: String,
     }
 
     impl Streams {
@@ -885,11 +1063,30 @@ mod backend {
         }
 
         pub fn pump(&mut self, shared: &Arc<Shared>) -> Result<(), AudioError> {
+            let started = std::time::Instant::now();
+            self.diag.wakeups += 1;
             self.mono.clear();
-            self.capture.read(&mut self.mono)?;
-            self.capture_state.feed(&self.mono, shared);
-            self.render
-                .write(&mut self.render_state, shared, &mut self.interleaved)
+            let (packets, frames) = self.capture.read(&mut self.mono)?;
+            self.diag.cap_packets += packets as u64;
+            self.diag.cap_frames += frames as u64;
+            // Feed the cable before running the model: the denoiser costs a
+            // few milliseconds and must never delay this period's write.
+            let written = self.render.write(
+                &mut self.render_state,
+                shared,
+                &mut self.interleaved,
+                &mut self.diag,
+            )?;
+            if written > 0 {
+                self.diag.rend_calls += 1;
+                self.diag.rend_frames += written as u64;
+            }
+            self.capture_state.feed(&self.mono, shared, &mut self.diag);
+            let micros = started.elapsed().as_micros() as u64;
+            if micros > self.diag.pump_max_us {
+                self.diag.pump_max_us = micros;
+            }
+            Ok(())
         }
     }
 
@@ -899,6 +1096,12 @@ mod backend {
         let buffer_hns = (config.buffer() as i64 * 10_000_000) / RATE as i64;
         let capture = CaptureEndpoint::open(&enumerator, config.input.as_deref(), buffer_hns)?;
         let render = RenderEndpoint::open(&enumerator, config.output.as_deref(), buffer_hns)?;
+        // Start with the target margin plus one full cable buffer already
+        // buffered (silence) so the first render call — which can ask for the
+        // whole cable buffer — still leaves the target depth behind.
+        shared.ring.clear();
+        let prime = TARGET_DEPTH + render.buffer_frames as usize;
+        shared.ring.push(&vec![0.0f32; prime]);
         let capture_state = CaptureState::new(
             capture.mix.rate,
             capture.mix.channels,
@@ -906,6 +1109,14 @@ mod backend {
             cleanup_from_u8(shared.cleanup.load(Ordering::Relaxed)),
         );
         let render_state = RenderState::new(render.mix.rate, render.mix.channels);
+        let summary = format!(
+            "capture {} Hz {} ch, render {} Hz {} ch, cable buffer {} frames",
+            capture.mix.rate,
+            capture.mix.channels,
+            render.mix.rate,
+            render.mix.channels,
+            render.buffer_frames
+        );
         Ok(Streams {
             capture,
             render,
@@ -914,6 +1125,8 @@ mod backend {
             mono: Vec::with_capacity(RATE as usize / 4),
             interleaved: Vec::with_capacity(RATE as usize / 2),
             config: config.clone(),
+            diag: Diag::default(),
+            summary,
         })
     }
 
@@ -951,7 +1164,7 @@ mod backend {
             }
         }
 
-        fn feed(&mut self, mono: &[f32], shared: &Arc<Shared>) {
+        fn feed(&mut self, mono: &[f32], shared: &Arc<Shared>, diag: &mut Diag) {
             if mono.is_empty() {
                 return;
             }
@@ -994,6 +1207,13 @@ mod backend {
                 let dry = *frame;
                 let mut wet = [0.0f32; FRAME];
                 denoiser.process(&dry, &mut wet);
+                diag.vad_sum += denoiser.last_vad() as f64;
+                diag.vad_n += 1;
+                diag.gate_min = diag.gate_min.min(denoiser.gate_gain());
+                diag.makeup = denoiser.makeup_gain();
+                if denoiser.last_silent_frame() {
+                    diag.silent += 1;
+                }
                 shared.input_level.update(&dry);
                 shared.output_level.update(&wet);
                 shared.ring.push(&wet);
@@ -1039,7 +1259,7 @@ mod backend {
             }
         }
 
-        fn fill(&mut self, frames: usize, shared: &Arc<Shared>, out: &mut Vec<f32>) {
+        fn fill(&mut self, frames: usize, shared: &Arc<Shared>, out: &mut Vec<f32>, diag: &mut Diag) {
             if frames == 0 {
                 return;
             }
@@ -1061,16 +1281,26 @@ mod backend {
             let want = (demand.floor() as usize).max(1);
             *owed = demand - want as f64;
 
+            // Below the lower half of the band, take one sample less per callback
+            // and hold it; the ring refills instead of settling on the edge.
+            let depth = shared.ring.len();
+            let low_water = TARGET_DEPTH - DEPTH_BAND / 2;
+            let take = if depth < low_water && want > 1 {
+                want - 1
+            } else {
+                want
+            };
+
             pull.clear();
             pull.resize(want, 0.0);
-            let got = shared.ring.pop(pull);
-            if got < want {
+            let got = shared.ring.pop(&mut pull[..take]);
+            if got < take {
                 // Underrun: fade the last sample out instead of holding a DC
                 // level into the cable.
                 shared.underruns.fetch_add(1, Ordering::Relaxed);
-                let missing = want - got;
-                let fade = missing.min(64).max(1);
-                for (offset, slot) in pull[got..].iter_mut().enumerate() {
+                let missing = take - got;
+                let fade = missing.min(128).max(1);
+                for (offset, slot) in pull[got..take].iter_mut().enumerate() {
                     *slot = if offset < fade {
                         *last * (1.0 - (offset + 1) as f32 / fade as f32)
                     } else {
@@ -1080,14 +1310,21 @@ mod backend {
                 *last = 0.0;
             } else if got > 0 {
                 *last = pull[got - 1];
+                // The held sample keeps the output continuous; the one left
+                // in the ring is the clock correction.
+                let hold = *last;
+                for slot in &mut pull[take..] {
+                    *slot = hold;
+                }
             }
 
             // Drift guard: the microphone and the cable run on separate
-            // clocks; keep the ring from creeping past a few tens of ms.
-            if shared.ring.len() > HIGH_WATER {
+            // clocks; keep the ring from creeping past the target margin.
+            if shared.ring.len() > TARGET_DEPTH + DEPTH_BAND {
                 let mut skip = [0.0f32; 1];
                 shared.ring.pop(&mut skip);
             }
+            diag.ring(shared.ring.len());
 
             let source: &[f32] = match resampler {
                 Some(resampler) => {

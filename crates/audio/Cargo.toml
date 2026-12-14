@@ -3,10 +3,12 @@ name = "noisejd-audio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Noise JD — WASAPI capture, DeepFilterNet3 suppression and virtual-cable output"
+description = "Noise JD — WASAPI capture, UL-UNAS suppression and virtual-cable output"
 
 [dependencies]
 thiserror = { workspace = true }
+realfft = "3"
+tract-onnx = "0.23"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
@@ -23,5 +25,3 @@ windows = { version = "0.62.2", features = [
     "Win32_Security",
 ] }
 noisejd-core = { path = "../core" }
-deep-filter-rt = "0.2"
-ndarray = "0.17"
