@@ -1007,12 +1007,13 @@ dependencies = [
 
 [[package]]
 name = "noisejd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "noisejd-audio",
  "noisejd-brand",
  "noisejd-core",
+ "noisejd-model",
  "serde",
  "serde_json",
  "tray-icon",
@@ -1023,10 +1024,13 @@ dependencies = [
 
 [[package]]
 name = "noisejd-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "noisejd-core",
+ "noisejd-model",
  "realfft",
+ "serde",
+ "serde_json",
  "thiserror",
  "tract-onnx",
  "windows",
@@ -1034,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "noisejd-brand"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "png 0.17.16",
  "resvg",
@@ -1042,10 +1046,22 @@ dependencies = [
 
 [[package]]
 name = "noisejd-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "noisejd-model"
+version = "0.2.0"
+dependencies = [
+ "noisejd-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tract-onnx",
+ "windows",
 ]
 
 [[package]]

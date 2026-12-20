@@ -24,6 +24,7 @@ fn main() {
     });
     // Verification hook: run the UI without touching a device.
     let audio_enabled = !args.iter().any(|arg| arg == "--no-audio");
+    let start_lab = args.iter().any(|arg| arg == "--lab");
 
     if args.iter().any(|arg| arg == "--list-devices") {
         for device in noisejd_audio::input_devices() {
@@ -52,7 +53,7 @@ fn main() {
     let _instance = instance;
     tray::start_show_listener();
 
-    if let Err(error) = native::run(audio_enabled, start_hidden) {
+    if let Err(error) = native::run(audio_enabled, start_hidden, start_lab) {
         eprintln!("[native] {error}");
     }
 }

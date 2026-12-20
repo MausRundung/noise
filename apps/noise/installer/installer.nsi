@@ -9,7 +9,7 @@ ManifestDPIAware true
 !include "LogicLib.nsh"
 
 !define PRODUCT_NAME "Noise JD"
-!define PRODUCT_VERSION "0.1.0"
+!define PRODUCT_VERSION "0.2.0"
 !define PRODUCT_PUBLISHER "Jansky Design"
 !define PRODUCT_EXE "NoiseJD.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NoiseJD"
@@ -25,7 +25,7 @@ SetCompressorDictSize 32
 Icon "..\assets\noisejd.ico"
 UninstallIcon "..\assets\noisejd.ico"
 
-VIProductVersion "0.1.0.0"
+VIProductVersion "0.2.0.0"
 VIAddVersionKey "ProductName" "${PRODUCT_NAME}"
 VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${PRODUCT_NAME} Setup"
@@ -37,8 +37,10 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 ${PRODUCT_PUBLISHER}"
 !define MUI_ICON "..\assets\noisejd.ico"
 !define MUI_UNICON "..\assets\noisejd.ico"
 !define MUI_WELCOMEPAGE_TITLE "Install ${PRODUCT_NAME} ${PRODUCT_VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "Live microphone noise suppression (UL-UNAS) with the virtual microphone built in.$\r$\n$\r$\nIncludes the VB-CABLE virtual audio driver by VB-Audio Software (www.vb-cable.com). VB-CABLE is donationware - all participations are welcome.$\r$\n$\r$\nThe app runs as a normal user; installing the audio driver needs administrator rights once. VB-CABLE needs a restart after a fresh installation."
+!define MUI_WELCOMEPAGE_TEXT "Live microphone noise suppression with three built-in models (Small, Medium, Large) and the virtual microphone included.$\r$\n$\r$\nUpdating keeps your settings, recordings and extra models. The running app is closed during the update.$\r$\n$\r$\nIncludes the VB-CABLE virtual audio driver by VB-Audio Software (www.vb-cable.com). VB-CABLE is donationware - all participations are welcome.$\r$\n$\r$\nThe app runs as a normal user; installing the audio driver needs administrator rights once. VB-CABLE needs a restart after a fresh installation."
 
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "Start ${PRODUCT_NAME}"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES

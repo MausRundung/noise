@@ -21,18 +21,22 @@
 
 #![deny(unsafe_code)]
 
+pub mod bench;
 pub mod denoise;
 pub mod level;
+pub mod recorder;
 pub mod resample;
 pub mod ring;
 
 mod engine;
 mod rt;
 
+pub use bench::{BenchResult, dataset_audio};
 pub use denoise::{Denoiser, FRAME_SIZE};
 pub use engine::{AudioError, AudioHandle, DeviceInfo, StartConfig, Status};
 pub use level::LevelMeter;
-pub use noisejd_core::Cleanup;
+pub use noisejd_core::{Cleanup, RecordCategory};
+pub use recorder::{ClipEntry, Recording};
 pub use ring::AudioRing;
 
 /// Capture endpoints, for `--list-devices`.

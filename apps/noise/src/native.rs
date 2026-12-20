@@ -8,11 +8,17 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use noisejd_audio::{AudioHandle, Cleanup, StartConfig, Status};
+use noisejd_audio::{
+    AudioHandle, BenchResult, Cleanup, RecordCategory, StartConfig, Status, bench, recorder,
+};
 use noisejd_core::{APP_NAME, Settings};
+use noisejd_model::ModelEntry;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DC_BRUSH, DeleteDC,
@@ -36,15 +42,19 @@ use windows::Win32::Graphics::GdiPlus::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     HTCAPTION, HTCLIENT, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, MSG, PostQuitMessage,
     RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_POPUP, WS_VISIBLE,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WS_POPUP, WS_VISIBLE, SW_SHOWNORMAL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -53,6 +63,11 @@ use crate::{platform, tray};
 const WINDOW_W: f32 = 440.0;
 const WINDOW_H: f32 = 690.0;
 const TITLEBAR_H: f32 = 44.0;
+/// Left edge of the titlebar action chips (Lab, minimize, close); everything
+/// before it is the drag handle.
+const TITLE_ACTIONS_X: f32 = 300.0;
+/// One-click clips stop by themselves after this long.
+const RECORD_AUTO_STOP: f32 = 15.0;
 
 const BG: u32 = 0xFF0A0A0B;
 const SURFACE: u32 = 0xFF141416;
@@ -71,6 +86,41 @@ const CLEANUP_CHOICES: [(Cleanup, &str); 3] = [
     (Cleanup::Light, "Light"),
     (Cleanup::Standard, "Standard"),
     (Cleanup::Strong, "Strong"),
+];
+
+/// The three presets offered above the full model list.
+struct ModelTier {
+    title: &'static str,
+    /// Catalog id; `None` is the compiled-in checkpoint.
+    model: Option<&'static str>,
+    caption: &'static str,
+}
+
+/// True when the running model id belongs to the tier. The catalog copy of
+/// the built-in checkpoint counts as Small too.
+fn tier_contains(tier: &ModelTier, id: &str) -> bool {
+    match tier.model {
+        None => id == noisejd_model::BUILTIN_ID || id == "ulunas-stream-full",
+        Some(model) => model == id,
+    }
+}
+
+const TIERS: [ModelTier; 3] = [
+    ModelTier {
+        title: "Small",
+        model: None,
+        caption: "Fastest — built-in, runs on any PC",
+    },
+    ModelTier {
+        title: "Medium",
+        model: Some(noisejd_model::MEDIUM_ID),
+        caption: "Balanced — full-band, silences steady hiss",
+    },
+    ModelTier {
+        title: "Large",
+        model: Some(noisejd_model::LARGE_ID),
+        caption: "Best for voice — full-band, keeps more detail",
+    },
 ];
 
 const WM_WAKE: u32 = WM_APP + 1;
@@ -162,8 +212,32 @@ enum Hit {
     Tone,
     Copy,
     Autostart,
+    Lab,
+    ModelSelect,
+    ModelItem(usize),
+    Tier(usize),
+    AddModel,
+    CatalogOpen,
+    CatalogItem(usize),
+    Rec(usize),
+    RemoveClip(usize),
+    BenchAll,
+    ModelsRefresh,
     Min,
     Close,
+}
+
+/// One row of the benchmark table.
+struct BenchRow {
+    label: String,
+    result: Option<BenchResult>,
+    error: Option<String>,
+}
+
+/// Progress messages from the benchmark worker thread.
+enum BenchMsg {
+    Row(String, Result<BenchResult, String>),
+    Done,
 }
 
 struct Toast {
@@ -203,6 +277,27 @@ pub struct Native {
     last_save: Instant,
     dirty: bool,
     timer_ms: u32,
+    lab: bool,
+    models: Vec<ModelEntry>,
+    clips: Vec<recorder::ClipEntry>,
+    bench_rx: Option<Receiver<BenchMsg>>,
+    bench_rows: Vec<BenchRow>,
+    model_dropdown: bool,
+    model_filter: String,
+    model_highlight: usize,
+    model_select_rect: RectF,
+    model_dropdown_rect: RectF,
+    catalog: &'static [noisejd_model::CatalogEntry],
+    catalog_dropdown: bool,
+    catalog_filter: String,
+    catalog_highlight: usize,
+    catalog_anchor: RectF,
+    catalog_dropdown_rect: RectF,
+    /// Model switch waiting for the engine to confirm (status id, display name).
+    pending_model: Option<(String, String)>,
+    dn_index: Option<usize>,
+    dn_progress: Arc<AtomicU64>,
+    dn_rx: Option<Receiver<Result<(), String>>>,
 }
 
 impl Native {
@@ -211,6 +306,7 @@ impl Native {
             input: settings.input_device.clone(),
             output: None,
             buffer_samples: settings.buffer_samples,
+            model: settings.model.clone(),
         };
         let handle = AudioHandle::spawn(start, settings.bypass, settings.cleanup, audio_enabled);
         let mut app = Self {
@@ -244,6 +340,26 @@ impl Native {
             last_save: Instant::now(),
             dirty: false,
             timer_ms: 250,
+            lab: false,
+            models: noisejd_model::list(),
+            clips: recorder::clips(),
+            bench_rx: None,
+            bench_rows: Vec::new(),
+            model_dropdown: false,
+            model_filter: String::new(),
+            model_highlight: 0,
+            model_select_rect: RectF::default(),
+            model_dropdown_rect: RectF::default(),
+            catalog: noisejd_model::catalog(),
+            catalog_dropdown: false,
+            catalog_filter: String::new(),
+            catalog_highlight: 0,
+            catalog_anchor: RectF::default(),
+            catalog_dropdown_rect: RectF::default(),
+            pending_model: None,
+            dn_index: None,
+            dn_progress: Arc::new(AtomicU64::new(0)),
+            dn_rx: None,
         };
         app.start_gdiplus();
         app
@@ -298,9 +414,19 @@ impl Native {
             self.status_rev = rev;
             self.status = self.handle.status();
             self.rebuild_labels();
+            if self.lab {
+                self.clips = recorder::clips();
+            }
             if let Some(error) = self.status.error.clone() {
+                self.pending_model = None;
                 self.toast(error, true);
             } else {
+                if let Some((wanted, name)) = self.pending_model.clone() {
+                    if self.status.running && self.status.model.as_deref() == Some(wanted.as_str()) {
+                        self.pending_model = None;
+                        self.toast(format!("Now using {name}"), false);
+                    }
+                }
                 self.repaint_soon();
             }
         }
@@ -343,14 +469,348 @@ impl Native {
         let _ = self.settings.save();
     }
 
+    /// Re-reads the model directory and the dataset index.
+    fn refresh_lab(&mut self) {
+        self.models = noisejd_model::list();
+        self.clips = recorder::clips();
+    }
+
+    fn start_bench(&mut self) {
+        if self.bench_rx.is_some() {
+            return;
+        }
+        self.refresh_lab();
+        if self.clips.is_empty() {
+            self.toast("Record a clip before benchmarking", true);
+            return;
+        }
+        let ids: Vec<(String, Option<String>)> = self
+            .models
+            .iter()
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    (!entry.is_builtin()).then(|| entry.id.clone()),
+                )
+            })
+            .collect();
+        let clips = self.clips.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.bench_rows.clear();
+        let spawned = std::thread::Builder::new()
+            .name("noisejd-bench".into())
+            .spawn(move || {
+                match bench::dataset_audio(&clips) {
+                    Ok(audio) => {
+                        for (label, id) in ids {
+                            let result = bench::run(id.as_deref(), &audio, 2);
+                            if sender.send(BenchMsg::Row(label, result)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(BenchMsg::Row("dataset".into(), Err(error)));
+                    }
+                }
+                let _ = sender.send(BenchMsg::Done);
+            });
+        match spawned {
+            Ok(_) => self.bench_rx = Some(receiver),
+            Err(_) => self.toast("Could not start the benchmark", true),
+        }
+    }
+
+    /// Drains benchmark progress; `true` when anything changed.
+    fn poll_bench(&mut self) -> bool {
+        let mut messages = Vec::new();
+        let mut closed = false;
+        if let Some(receiver) = &self.bench_rx {
+            loop {
+                match receiver.try_recv() {
+                    Ok(message) => messages.push(message),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if closed {
+            self.bench_rx = None;
+        }
+        let mut changed = false;
+        for message in messages {
+            match message {
+                BenchMsg::Row(label, Ok(result)) => {
+                    self.bench_rows.push(BenchRow {
+                        label,
+                        result: Some(result),
+                        error: None,
+                    });
+                    changed = true;
+                }
+                BenchMsg::Row(label, Err(error)) => {
+                    self.bench_rows.push(BenchRow {
+                        label,
+                        result: None,
+                        error: Some(error),
+                    });
+                    changed = true;
+                }
+                BenchMsg::Done => {
+                    self.bench_rx = None;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if self.bench_rx.is_none() {
+                self.toast("Benchmark complete", false);
+            }
+            self.repaint_soon();
+        }
+        changed
+    }
+
+    fn start_download(&mut self, index: usize) {
+        let Some(entry) = self.catalog.get(index) else {
+            return;
+        };
+        if self.dn_rx.is_some() {
+            self.toast("One download at a time", false);
+            return;
+        }
+        if noisejd_model::catalog_installed(entry) {
+            self.toast(
+                format!("{} is already added — pick it above", entry.name),
+                false,
+            );
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let progress = Arc::new(AtomicU64::new(0));
+        let tick = Arc::clone(&progress);
+        let name = entry.name;
+        let spawned = std::thread::Builder::new()
+            .name("noisejd-model-dl".into())
+            .spawn(move || {
+                let result = noisejd_model::download(entry, &mut |bytes| {
+                    tick.store(bytes, Ordering::Relaxed);
+                });
+                let _ = sender.send(result.map_err(|error| error.to_string()));
+            });
+        match spawned {
+            Ok(_) => {
+                self.dn_index = Some(index);
+                self.dn_progress = progress;
+                self.dn_rx = Some(receiver);
+                self.toast(format!("Downloading {name}…"), false);
+            }
+            Err(_) => self.toast("Could not start the download", true),
+        }
+    }
+
+    fn poll_download(&mut self) {
+        if self.dn_rx.is_none() {
+            return;
+        }
+        let received = match self.dn_rx.as_ref().map(|receiver| receiver.try_recv()) {
+            Some(Ok(result)) => Some(result),
+            Some(Err(TryRecvError::Disconnected)) => Some(Err("download stopped".to_string())),
+            _ => None,
+        };
+        let Some(result) = received else {
+            self.repaint_soon();
+            return;
+        };
+        let index = self.dn_index.take();
+        self.dn_rx = None;
+        match result {
+            Ok(()) => {
+                self.refresh_lab();
+                let added = index
+                    .and_then(|index| self.catalog.get(index))
+                    .map(|entry| (entry.id, entry.name));
+                match added {
+                    Some((id, name)) if self.models.iter().any(|entry| entry.id == id) => {
+                        self.settings.model = Some(id.to_string());
+                        self.pending_model = Some((id.to_string(), name.to_string()));
+                        self.apply_audio();
+                        self.toast(format!("{name} added"), false);
+                    }
+                    Some((_, name)) => self.toast(format!("{name} added"), false),
+                    None => self.toast("Model added", false),
+                }
+            }
+            Err(error) => self.toast(error, true),
+        }
+        self.repaint_soon();
+    }
+
+    fn selected_model(&self) -> &str {
+        self.settings
+            .model
+            .as_deref()
+            .unwrap_or(noisejd_model::BUILTIN_ID)
+    }
+
+    /// Display name of the model the engine is actually running.
+    fn active_model_name(&self) -> String {
+        let id = self.active_model_id();
+        self.models
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| "UL-UNAS".to_string())
+    }
+
+    /// Attribution line shown in the footer.
+    fn model_credit(&self, id: &str) -> &'static str {
+        match id {
+            noisejd_model::BUILTIN_ID | "ulunas-stream-full" => "Nanjing University",
+            noisejd_model::MEDIUM_ID | noisejd_model::LARGE_ID => "Ceva",
+            _ => "user model",
+        }
+    }
+
+    fn clip_count(&self, category: RecordCategory) -> usize {
+        self.clips
+            .iter()
+            .filter(|clip| clip.category == category)
+            .count()
+    }
+
+    /// Measured speed word for a model, or a sensible default.
+    fn model_speed(&self, id: &str) -> &'static str {
+        self.bench_rows
+            .iter()
+            .find_map(|bench| {
+                bench
+                    .result
+                    .as_ref()
+                    .filter(|result| result.model == id)
+                    .map(|result| speed_word(result.realtime_x))
+            })
+            .unwrap_or_else(|| {
+                if id == noisejd_model::BUILTIN_ID || id == "ulunas-stream-full" {
+                    "Fast"
+                } else {
+                    "—"
+                }
+            })
+    }
+
+    fn select_model(&mut self, index: usize) {
+        let Some(entry) = self.models.get(index).cloned() else {
+            return;
+        };
+        let id = (!entry.is_builtin()).then(|| entry.id.clone());
+        if self.settings.model == id {
+            self.toast(format!("{} is already in use", entry.name), false);
+            return;
+        }
+        self.settings.model = id;
+        self.pending_model = Some((
+            self.settings
+                .model
+                .clone()
+                .unwrap_or_else(|| noisejd_model::BUILTIN_ID.to_string()),
+            entry.name.clone(),
+        ));
+        self.apply_audio();
+    }
+
+    /// Tier matching the stored choice, if any.
+    fn selected_tier(&self) -> Option<usize> {
+        let id = self.selected_model();
+        TIERS.iter().position(|tier| tier_contains(tier, id))
+    }
+
+    /// Applies one of the three presets, downloading it first if needed.
+    fn choose_tier(&mut self, index: usize) {
+        let Some(tier) = TIERS.get(index) else {
+            return;
+        };
+        let Some(id) = tier.model else {
+            let already = self.status.running
+                && self
+                    .status
+                    .model
+                    .as_deref()
+                    .is_some_and(|running| tier_contains(tier, running));
+            if already {
+                self.toast("Small is already in use", false);
+                return;
+            }
+            self.settings.model = None;
+            self.pending_model = Some((
+                noisejd_model::BUILTIN_ID.to_string(),
+                "UL-UNAS".to_string(),
+            ));
+            self.apply_audio();
+            return;
+        };
+        let bundled = self
+            .models
+            .iter()
+            .any(|entry| entry.id == id && entry.path.is_none());
+        if !bundled {
+            let Some(catalog_index) = self.catalog.iter().position(|entry| entry.id == id) else {
+                return;
+            };
+            if !noisejd_model::catalog_installed(&self.catalog[catalog_index]) {
+                self.start_download(catalog_index);
+                return;
+            }
+        }
+        self.refresh_lab();
+        if self.settings.model.as_deref() == Some(id)
+            && self.status.model.as_deref() == Some(id)
+        {
+            self.toast(format!("{} is already in use", tier.title), false);
+            return;
+        }
+        self.settings.model = Some(id.to_string());
+        let name = self
+            .models
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        self.pending_model = Some((id.to_string(), name));
+        self.apply_audio();
+    }
+
+    fn open_models_folder(&mut self) {
+        let dir = noisejd_model::models_dir();
+        let wide: Vec<u16> = dir
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        self.toast("Drop .onnx files there, then Refresh", false);
+    }
+
     fn apply_audio(&mut self) {
         self.handle.start(StartConfig {
             input: self.settings.input_device.clone(),
             output: None,
             buffer_samples: self.settings.buffer_samples,
+            model: self.settings.model.clone(),
         });
-        self.dirty = true;
-    }
+        self.dirty = true;    }
 
     fn selection(&self) -> String {
         self.settings
@@ -413,6 +873,8 @@ impl Native {
             self.repaint_soon();
         }
         self.poll();
+        self.poll_bench();
+        self.poll_download();
         if let Some(toast) = &self.toast {
             if toast.created.elapsed() > Duration::from_secs(4) {
                 self.toast = None;
@@ -424,14 +886,19 @@ impl Native {
         }
 
         let visible = !self.hidden;
+        if self.status.recording.is_some() {
+            if self.handle.recording_seconds() >= RECORD_AUTO_STOP {
+                self.handle.stop_record();
+            } else {
+                self.repaint_soon();
+            }
+        }
         let live = self.handle.input_level() > 0.0005 || self.handle.output_level() > 0.0005;
-        eprintln!(
-            "[lv] in={:.6} out={:.6} live={live} anim={}",
-            self.handle.input_level(),
-            self.handle.output_level(),
-            self.meter_rect.Width
-        );
-        let interval = if self.toast.is_some() || (live && visible) {
+        let interval = if self.toast.is_some()
+            || (live && visible)
+            || self.status.recording.is_some()
+            || self.dn_rx.is_some()
+        {
             100
         } else {
             250
@@ -441,7 +908,7 @@ impl Native {
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_ID, interval, None);
             }
-        } else if live && visible {
+        } else if live && visible && !self.lab {
             // Signal present: refresh just the meter tracks at 10 fps.
             self.animate_meters();
         }
@@ -519,6 +986,42 @@ impl Native {
 
     fn on_click(&mut self, x: f32, y: f32) {
         let hit = self.hit_at(x, y);
+        if self.catalog_dropdown {
+            match hit {
+                Some(Hit::CatalogItem(index)) => {
+                    self.catalog_dropdown = false;
+                    self.start_download(index);
+                }
+                Some(Hit::CatalogOpen) => self.catalog_dropdown = false,
+                _ => {
+                    if !inside(self.catalog_dropdown_rect, x, y)
+                        && !inside(self.catalog_anchor, x, y)
+                    {
+                        self.catalog_dropdown = false;
+                    }
+                }
+            }
+            self.repaint_soon();
+            return;
+        }
+        if self.model_dropdown {
+            match hit {
+                Some(Hit::ModelItem(index)) => {
+                    self.model_dropdown = false;
+                    self.select_model(index);
+                }
+                Some(Hit::ModelSelect) => self.model_dropdown = false,
+                _ => {
+                    if !inside(self.model_dropdown_rect, x, y)
+                        && !inside(self.model_select_rect, x, y)
+                    {
+                        self.model_dropdown = false;
+                    }
+                }
+            }
+            self.repaint_soon();
+            return;
+        }
         if self.dropdown_open {
             match hit {
                 Some(Hit::SelectItem(index)) => {
@@ -589,8 +1092,71 @@ impl Native {
                     Err(error) => self.toast(format!("Start with Windows: {error}"), true),
                 }
             }
+            Some(Hit::Lab) => {
+                self.lab = !self.lab;
+                self.dropdown_open = false;
+                self.close_dropdowns();
+                if self.lab {
+                    self.refresh_lab();
+                }
+            }
+            Some(Hit::Tier(index)) => self.choose_tier(index),
+            Some(Hit::ModelSelect) => {
+                self.model_dropdown = !self.model_dropdown;
+                self.catalog_dropdown = false;
+                if self.model_dropdown {
+                    self.model_filter.clear();
+                    self.model_highlight = 0;
+                    unsafe {
+                        let _ = SetFocus(Some(self.hwnd));
+                    }
+                }
+            }
+            Some(Hit::AddModel) => self.open_models_folder(),
+            Some(Hit::CatalogOpen) => {
+                self.catalog_dropdown = !self.catalog_dropdown;
+                self.model_dropdown = false;
+                if self.catalog_dropdown {
+                    self.catalog_filter.clear();
+                    self.catalog_highlight = 0;
+                    unsafe {
+                        let _ = SetFocus(Some(self.hwnd));
+                    }
+                }
+            }
+            Some(Hit::Rec(index)) => {
+                let category = match index {
+                    0 => RecordCategory::Static,
+                    1 => RecordCategory::Unwanted,
+                    _ => RecordCategory::Keep,
+                };
+                if self.status.recording == Some(category) {
+                    self.handle.stop_record();
+                } else {
+                    self.handle.record(category);
+                }
+            }
+            Some(Hit::RemoveClip(index)) => {
+                if let Some(clip) = self.clips.get(index).cloned() {
+                    match recorder::remove(&clip.file) {
+                        Ok(()) => {
+                            self.refresh_lab();
+                            self.toast("Clip removed", false);
+                        }
+                        Err(error) => self.toast(error, true),
+                    }
+                }
+            }
+            Some(Hit::BenchAll) => self.start_bench(),
+            Some(Hit::ModelsRefresh) => {
+                self.refresh_lab();
+                self.toast("Model list refreshed", false);
+            }
             Some(Hit::Min) | Some(Hit::Close) => self.hide_to_tray(),
-            Some(Hit::SelectItem(_)) | None => {}
+            Some(Hit::SelectItem(_))
+            | Some(Hit::ModelItem(_))
+            | Some(Hit::CatalogItem(_))
+            | None => {}
         }
         self.repaint_soon();
     }
@@ -619,6 +1185,18 @@ impl Drop for Native {
 
 fn inside(rect: RectF, x: f32, y: f32) -> bool {
     x >= rect.X && x <= rect.X + rect.Width && y >= rect.Y && y <= rect.Y + rect.Height
+}
+
+/// Moves a list highlight by one row, clamped to `count` entries.
+fn step(index: usize, up: bool, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    if up {
+        index.saturating_sub(1)
+    } else {
+        (index + 1).min(count - 1)
+    }
 }
 
 fn copy_text(text: &str) {
@@ -867,6 +1445,8 @@ struct Layout {
     hits: Vec<(Hit, RectF)>,
     dropdown_rect: RectF,
     select_rect: RectF,
+    model_dropdown_rect: RectF,
+    catalog_dropdown_rect: RectF,
 }
 
 impl Layout {
@@ -875,6 +1455,8 @@ impl Layout {
             hits: Vec::new(),
             dropdown_rect: RectF::default(),
             select_rect: RectF::default(),
+            model_dropdown_rect: RectF::default(),
+            catalog_dropdown_rect: RectF::default(),
         }
     }
 
@@ -900,11 +1482,24 @@ impl Native {
         let canvas = Canvas::new(graphics, s, &fonts);
 
         self.paint_titlebar(&canvas, &fonts, width, &mut layout);
-        self.paint_card(&canvas, &fonts, width, s, &mut layout);
-        let audio_end = self.paint_audio(&canvas, &fonts, width, s, &mut layout);
-        self.paint_options(&canvas, &fonts, width, s, &mut layout, audio_end + 16.0 * s);
+        if self.lab {
+            self.meter_rect = RectF::default();
+            self.paint_lab(&canvas, &fonts, width, s, &mut layout, height);
+        } else {
+            self.paint_card(&canvas, &fonts, width, s, &mut layout);
+            let tier_top = (TITLEBAR_H + 14.0) * s + 232.0 * s + 12.0 * s;
+            let tier_end = self.paint_tier_section(&canvas, &fonts, width, s, &mut layout, tier_top);
+            let audio_end = self.paint_audio(&canvas, &fonts, width, s, &mut layout, tier_end + 12.0 * s);
+            self.paint_options(&canvas, &fonts, width, s, &mut layout, audio_end + 16.0 * s);
+        }
+        if self.model_dropdown {
+            self.paint_model_dropdown(&canvas, &fonts, s, &mut layout);
+        }
+        if self.catalog_dropdown {
+            self.paint_catalog_dropdown(&canvas, &fonts, s, &mut layout);
+        }
         self.paint_footer(&canvas, &fonts, width, s, height);
-        if self.dropdown_open {
+        if self.dropdown_open && !self.lab {
             self.paint_dropdown(&canvas, &fonts, s, &mut layout);
         }
         self.paint_toast(&canvas, &fonts, width, height, s);
@@ -912,6 +1507,8 @@ impl Native {
         self.hits = layout.hits;
         self.dropdown_rect = layout.dropdown_rect;
         self.select_rect = layout.select_rect;
+        self.model_dropdown_rect = layout.model_dropdown_rect;
+        self.catalog_dropdown_rect = layout.catalog_dropdown_rect;
         unsafe {
             GdipDeleteGraphics(graphics);
         }
@@ -967,6 +1564,25 @@ impl Native {
             layout.hit(hit, rect);
             x -= 38.0 * s;
         }
+
+        let lab = rect(TITLE_ACTIONS_X * s, (h - 26.0 * s) / 2.0, 40.0 * s, 26.0 * s);
+        let lab_hot = self.hover == Some(Hit::Lab);
+        if self.lab {
+            canvas.fill(lab, SURFACE_HI, 5.0 * s);
+        } else if lab_hot {
+            canvas.fill(lab, 0x14FFFFFF, 5.0 * s);
+        }
+        canvas.text(
+            "Lab",
+            lab.X,
+            lab.Y,
+            lab.Width,
+            lab.Height,
+            fonts.reg(5),
+            if self.lab || lab_hot { INK } else { MUTED },
+            StringAlignmentCenter,
+        );
+        layout.hit(Hit::Lab, lab);
     }
 
     fn paint_card(
@@ -1029,8 +1645,14 @@ impl Native {
         } else if self.settings.bypass {
             "The microphone passes through untouched.".to_string()
         } else {
+            let entry = self
+                .models
+                .iter()
+                .find(|entry| entry.id == self.active_model_id());
+            let name = entry.map(|entry| entry.name.as_str()).unwrap_or("UL-UNAS");
+            let rate_khz = entry.map(|entry| entry.frame.rate / 1000).unwrap_or(16);
             format!(
-                "UL-UNAS · 16 kHz · {:.0} ms → {}",
+                "{name} · {rate_khz} kHz · {:.0} ms → {}",
                 self.settings.buffer_ms(),
                 self.mic_short
             )
@@ -1115,6 +1737,62 @@ impl Native {
         );
     }
 
+    /// Main-page tier chooser with the running model's name beside it.
+    fn paint_tier_section(
+        &mut self,
+        canvas: &Canvas,
+        fonts: &Fonts,
+        width: f32,
+        s: f32,
+        layout: &mut Layout,
+        y: f32,
+    ) -> f32 {
+        let x = PAD * s;
+        let w = width - 2.0 * PAD * s;
+        canvas.text(
+            "MODEL",
+            x,
+            y,
+            w * 0.4,
+            12.0 * s,
+            fonts.reg(1),
+            MUTED,
+            StringAlignmentNear,
+        );
+        let name = self.active_model_name();
+        canvas.text(
+            &name,
+            x + w * 0.4,
+            y,
+            w * 0.6,
+            12.0 * s,
+            fonts.reg(1),
+            MUTED,
+            StringAlignmentCenter,
+        );
+        let chip_y = y + 20.0 * s;
+        let gap = 6.0 * s;
+        let chip_w = (w - 2.0 * gap) / 3.0;
+        let selected = self.selected_tier();
+        for (index, tier) in TIERS.iter().enumerate() {
+            let rec = rect(x + index as f32 * (chip_w + gap), chip_y, chip_w, 30.0 * s);
+            let chosen = selected == Some(index);
+            canvas.fill(rec, if chosen { SURFACE_HI } else { FIELD }, 8.0 * s);
+            canvas.text(
+                tier.title,
+                rec.X,
+                rec.Y,
+                rec.Width,
+                rec.Height,
+                fonts.reg(if chosen { 6 } else { 5 }),
+                if chosen { INK } else { MUTED },
+                StringAlignmentCenter,
+            );
+            layout.hit(Hit::Tier(index), rec);
+        }
+        chip_y + 30.0 * s
+    }
+
     fn paint_audio(
         &mut self,
         canvas: &Canvas,
@@ -1122,10 +1800,11 @@ impl Native {
         width: f32,
         s: f32,
         layout: &mut Layout,
+        start_y: f32,
     ) -> f32 {
         let x = PAD * s;
         let w = width - 2.0 * PAD * s;
-        let mut y = (TITLEBAR_H + 14.0) * s + 232.0 * s + 14.0 * s;
+        let mut y = start_y;
 
         canvas.text(
             "AUDIO",
@@ -1359,13 +2038,872 @@ impl Native {
         layout.hit(Hit::Autostart, switch_rect);
     }
 
-    fn paint_footer(&self, canvas: &Canvas, fonts: &Fonts, width: f32, s: f32, height: f32) {
-        let x = PAD * s;
+    fn action_width(&self, canvas: &Canvas, fonts: &Fonts, label: &str, s: f32) -> f32 {
+        self.button_width(canvas, fonts, label, 6) + 22.0 * s
+    }
+
+    /// Small text action chip shared by the lab sections (flat fill).
+    fn paint_action(
+        &self,
+        canvas: &Canvas,
+        fonts: &Fonts,
+        label: &str,
+        x: f32,
+        y: f32,
+        s: f32,
+        hit: Hit,
+    ) -> RectF {
+        let chip = rect(x, y, self.action_width(canvas, fonts, label, s), 24.0 * s);
+        let hot = self.hover == Some(hit);
+        canvas.fill(chip, if hot { SURFACE_HI } else { FIELD }, 6.0 * s);
+        canvas.text(
+            label,
+            chip.X,
+            chip.Y,
+            chip.Width,
+            chip.Height,
+            fonts.reg(5),
+            if hot { INK } else { MUTED },
+            StringAlignmentCenter,
+        );
+        chip
+    }
+
+    /// Installed models matching the dropdown filter, as indices into
+    /// [`Self::models`].
+    fn filtered_models(&self) -> Vec<usize> {
+        let needle = self.model_filter.trim().to_lowercase();
+        self.models
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                needle.is_empty()
+                    || entry.name.to_lowercase().contains(&needle)
+                    || entry.id.to_lowercase().contains(&needle)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Catalog entries matching the dropdown filter, as indices into
+    /// [`Self::catalog`].
+    fn filtered_catalog(&self) -> Vec<usize> {
+        let needle = self.catalog_filter.trim().to_lowercase();
+        self.catalog
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                needle.is_empty()
+                    || entry.name.to_lowercase().contains(&needle)
+                    || entry.id.to_lowercase().contains(&needle)
+                    || entry.note.to_lowercase().contains(&needle)
+                    || entry
+                        .good_for
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(&needle))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Id of the model the engine reports as running; falls back to the
+    /// stored choice when audio is stopped.
+    fn active_model_id(&self) -> String {
+        if self.status.running {
+            if let Some(id) = &self.status.model {
+                return id.clone();
+            }
+        }
+        self.selected_model().to_string()
+    }
+
+    fn close_dropdowns(&mut self) {
+        self.model_dropdown = false;
+        self.catalog_dropdown = false;
+    }
+
+    /// Printable characters go to the open dropdown's search field.
+    fn on_search_char(&mut self, ch: char) -> bool {
+        if self.model_dropdown {
+            self.model_filter.push(ch);
+            self.model_highlight = 0;
+            self.repaint_soon();
+            true
+        } else if self.catalog_dropdown {
+            self.catalog_filter.push(ch);
+            self.catalog_highlight = 0;
+            self.repaint_soon();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Search-field editing and list navigation while a dropdown is open.
+    fn on_search_key(&mut self, vk: u32) -> bool {
+        const BACK: u32 = 0x08;
+        const RETURN: u32 = 0x0D;
+        const ESCAPE: u32 = 0x1B;
+        const UP: u32 = 0x26;
+        const DOWN: u32 = 0x28;
+        if !self.model_dropdown && !self.catalog_dropdown {
+            return false;
+        }
+        match vk {
+            ESCAPE => self.close_dropdowns(),
+            BACK => {
+                if self.model_dropdown {
+                    self.model_filter.pop();
+                    self.model_highlight = 0;
+                } else {
+                    self.catalog_filter.pop();
+                    self.catalog_highlight = 0;
+                }
+            }
+            UP | DOWN => {
+                let up = vk == UP;
+                if self.model_dropdown {
+                    let count = self.filtered_models().len();
+                    self.model_highlight = step(self.model_highlight, up, count);
+                } else {
+                    let count = self.filtered_catalog().len();
+                    self.catalog_highlight = step(self.catalog_highlight, up, count);
+                }
+            }
+            RETURN => {
+                if self.model_dropdown {
+                    let filtered = self.filtered_models();
+                    if let Some(index) = filtered.get(self.model_highlight).copied() {
+                        self.model_dropdown = false;
+                        self.select_model(index);
+                    }
+                } else {
+                    let filtered = self.filtered_catalog();
+                    if let Some(index) = filtered.get(self.catalog_highlight).copied() {
+                        self.catalog_dropdown = false;
+                        self.start_download(index);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        self.repaint_soon();
+        true
+    }
+
+    /// Five-dot quality rating.
+    fn paint_rating(&self, canvas: &Canvas, x: f32, y: f32, s: f32, quality: u8) {
+        for index in 0..5 {
+            let color = if (index as u8) < quality { INK } else { BORDER };
+            canvas.circle(x + index as f32 * 7.0 * s, y, 2.2 * s, color);
+        }
+    }
+
+    /// Lab page: model cards, one-click capture and the per-model ranking.
+    fn paint_lab(
+        &mut self,
+        canvas: &Canvas,
+        fonts: &Fonts,
+        width: f32,
+        s: f32,
+        layout: &mut Layout,
+        height: f32,
+    ) {
+        let outer_x = PAD * s;
+        let outer_w = width - 2.0 * PAD * s;
+        let x = outer_x + 14.0 * s;
+        let w = outer_w - 28.0 * s;
+        let inner = 14.0 * s;
+
+        let models_h = inner * 2.0
+            + 22.0 * s
+            + 34.0 * s
+            + 6.0 * s
+            + 16.0 * s
+            + 6.0 * s
+            + 34.0 * s
+            + 6.0 * s
+            + 16.0 * s
+            + 8.0 * s
+            + 18.0 * s
+            + 26.0 * s;
+
+        let clip_rows = self.clips.len().min(2);
+        let clips_h = if clip_rows > 0 {
+            18.0 * s + clip_rows as f32 * 26.0 * s + 4.0 * s
+        } else {
+            0.0
+        };
+        let record_h = inner * 2.0 + 22.0 * s + 58.0 * s + 24.0 * s + clips_h;
+
+        let bench_shown = self.bench_rows.len().min(5);
+        let bench_h = inner * 2.0 + 20.0 * s + bench_shown.max(1) as f32 * 20.0 * s;
+
+        let top = (TITLEBAR_H + 12.0) * s;
+        let bottom = height - 70.0 * s;
+        let slack = (bottom - top - (models_h + record_h + bench_h)).max(0.0);
+        let gap = (slack / 2.0).clamp(10.0 * s, 46.0 * s);
+
+        // Models card
+        let card = rect(outer_x, top, outer_w, models_h);
+        canvas.fill(card, SURFACE, 10.0 * s);
+        canvas.stroke(card, BORDER, 10.0 * s, 1.0 * s);
+        let mut cy = top + inner;
+        canvas.text(
+            "MODELS",
+            x,
+            cy,
+            w - 90.0 * s,
+            16.0 * s,
+            fonts.reg(1),
+            MUTED,
+            StringAlignmentNear,
+        );
+        let refresh_x = x + w - self.action_width(canvas, fonts, "Refresh", s);
+        let refresh = self.paint_action(canvas, fonts, "Refresh", refresh_x, cy - 4.0 * s, s, Hit::ModelsRefresh);
+        layout.hit(Hit::ModelsRefresh, refresh);
+        let add_x = refresh_x - self.action_width(canvas, fonts, "Add model…", s) - 6.0 * s;
+        let add = self.paint_action(canvas, fonts, "Add model…", add_x, cy - 4.0 * s, s, Hit::AddModel);
+        layout.hit(Hit::AddModel, add);
+        cy += 22.0 * s;
+
+        // Three presets: pick by size, not by model name.
+        let selected_tier = self.selected_tier();
+        let tier_gap = 6.0 * s;
+        let tier_w = (w - 2.0 * tier_gap) / 3.0;
+        for (index, tier) in TIERS.iter().enumerate() {
+            let rec = rect(
+                x + index as f32 * (tier_w + tier_gap),
+                cy,
+                tier_w,
+                34.0 * s,
+            );
+            let selected = selected_tier == Some(index);
+            canvas.fill(rec, if selected { SURFACE_HI } else { FIELD }, 8.0 * s);
+            canvas.text(
+                tier.title,
+                rec.X,
+                rec.Y + 3.0 * s,
+                rec.Width,
+                17.0 * s,
+                fonts.reg(if selected { 6 } else { 5 }),
+                if selected { INK } else { MUTED },
+                StringAlignmentCenter,
+            );
+            let sub = match tier.model {
+                None => "built-in".to_string(),
+                Some(id) => self
+                    .catalog
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| size_word(entry.size))
+                    .unwrap_or_else(|| "bundled".to_string()),
+            };
+            canvas.text(
+                &sub,
+                rec.X,
+                rec.Y + 19.0 * s,
+                rec.Width,
+                13.0 * s,
+                fonts.reg(1),
+                MUTED,
+                StringAlignmentCenter,
+            );
+            layout.hit(Hit::Tier(index), rec);
+        }
+        cy += 34.0 * s + 6.0 * s;
+        let caption = selected_tier
+            .map(|index| TIERS[index].caption)
+            .unwrap_or("Custom model from the list below");
+        canvas.text(
+            caption,
+            x,
+            cy,
+            w,
+            14.0 * s,
+            fonts.reg(1),
+            MUTED,
+            StringAlignmentNear,
+        );
+        cy += 16.0 * s + 6.0 * s;
+
+        // Dropdown field, same widget as the input picker on the main page.
+        let field = rect(x, cy, w, 34.0 * s);
+        canvas.fill(field, SURFACE_HI, 8.0 * s);
+        let selected_id = self.active_model_id();
+        let entry = self.models.iter().find(|entry| entry.id == selected_id);
+        let name = entry.map(|entry| entry.name.as_str()).unwrap_or("UL-UNAS");
+        if self.status.running {
+            canvas.circle(field.X + 12.0 * s, field.Y + field.Height / 2.0, 3.0 * s, GREEN);
+        }
+        canvas.text(
+            name,
+            field.X + 24.0 * s,
+            field.Y,
+            field.Width - 60.0 * s,
+            field.Height,
+            fonts.reg(6),
+            INK,
+            StringAlignmentNear,
+        );
+        canvas.triangle(
+            field.X + field.Width - 14.0 * s,
+            field.Y + field.Height / 2.0,
+            if self.hover == Some(Hit::ModelSelect) {
+                INK
+            } else {
+                MUTED
+            },
+        );
+        self.model_select_rect = field;
+        layout.hit(Hit::ModelSelect, field);
+        cy += 34.0 * s + 6.0 * s;
+
+        let note = entry.map(|entry| entry.note.clone()).unwrap_or_default();
+        let tags = entry
+            .map(|entry| entry.good_for.join(", "))
+            .unwrap_or_default();
+        let detail = if tags.is_empty() {
+            note
+        } else {
+            format!("{note} · {tags}")
+        };
+        canvas.text(
+            &detail,
+            x,
+            cy,
+            w - 100.0 * s,
+            16.0 * s,
+            fonts.reg(2),
+            MUTED,
+            StringAlignmentNear,
+        );
+        let speed = self.model_speed(&selected_id);
+        canvas.text(
+            speed,
+            x + w - 96.0 * s,
+            cy,
+            50.0 * s,
+            16.0 * s,
+            fonts.reg(2),
+            MUTED,
+            StringAlignmentCenter,
+        );
+        self.paint_rating(
+            canvas,
+            x + w - 40.0 * s,
+            cy + 8.0 * s,
+            s,
+            entry.map(|entry| entry.quality).unwrap_or(3),
+        );
+        cy += 16.0 * s + 8.0 * s;
+
+        canvas.text(
+            "GET MORE MODELS",
+            x,
+            cy,
+            w,
+            14.0 * s,
+            fonts.reg(1),
+            MUTED,
+            StringAlignmentNear,
+        );
+        cy += 18.0 * s;
+        let row = rect(x, cy, w, 26.0 * s);
+        let downloads = self
+            .catalog
+            .iter()
+            .filter(|item| !noisejd_model::catalog_installed(item))
+            .count();
+        canvas.text(
+            "Browse the model catalog",
+            row.X,
+            row.Y,
+            row.Width - 120.0 * s,
+            row.Height,
+            fonts.reg(5),
+            INK,
+            StringAlignmentNear,
+        );
+        canvas.text(
+            &format!("{downloads} to try"),
+            row.X + row.Width - 118.0 * s,
+            row.Y,
+            52.0 * s,
+            row.Height,
+            fonts.reg(2),
+            MUTED,
+            StringAlignmentCenter,
+        );
+        let chip_x = row.X + row.Width - self.action_width(canvas, fonts, "Open", s);
+        let chip = self.paint_action(canvas, fonts, "Open", chip_x, row.Y, s, Hit::CatalogOpen);
+        layout.hit(Hit::CatalogOpen, chip);
+        self.catalog_anchor = row;
+
+        // Record card
+        let record_top = top + models_h + gap;
+        let card = rect(outer_x, record_top, outer_w, record_h);
+        canvas.fill(card, SURFACE, 10.0 * s);
+        canvas.stroke(card, BORDER, 10.0 * s, 1.0 * s);
+        let mut cy = record_top + inner;
+        canvas.text(
+            "RECORD YOUR MIC",
+            x,
+            cy,
+            w - 90.0 * s,
+            16.0 * s,
+            fonts.reg(1),
+            MUTED,
+            StringAlignmentNear,
+        );
+        canvas.text(
+            &format!("{} clips", self.clips.len()),
+            x + w - 90.0 * s,
+            cy,
+            90.0 * s,
+            16.0 * s,
+            fonts.reg(2),
+            MUTED,
+            StringAlignmentCenter,
+        );
+        cy += 22.0 * s;
+
+        let recording = self.status.recording;
+        let seconds_left = (RECORD_AUTO_STOP - self.handle.recording_seconds()).max(0.0);
+        let cards = [
+            (RecordCategory::Static, "Background", "fans, hum, hiss"),
+            (RecordCategory::Unwanted, "Unwanted", "keys, clicks, chatter"),
+            (RecordCategory::Keep, "Your voice", "normal speech"),
+        ];
+        let gap_x = 8.0 * s;
+        let card_w = (w - 2.0 * gap_x) / 3.0;
+        for (index, (category, title, hint)) in cards.iter().enumerate() {
+            let chip = rect(x + index as f32 * (card_w + gap_x), cy, card_w, 54.0 * s);
+            let active = recording == Some(*category);
+            let hot = self.hover == Some(Hit::Rec(index));
+            canvas.fill(chip, if active || hot { SURFACE_HI } else { FIELD }, 8.0 * s);
+            canvas.text(
+                title,
+                chip.X,
+                chip.Y + 5.0 * s,
+                chip.Width,
+                18.0 * s,
+                fonts.reg(5),
+                if active { AMBER } else { INK },
+                StringAlignmentCenter,
+            );
+            let sub = if active {
+                format!("{seconds_left:.0} s left")
+            } else {
+                match self.clip_count(*category) {
+                    0 => hint.to_string(),
+                    1 => "1 clip".to_string(),
+                    count => format!("{count} clips"),
+                }
+            };
+            canvas.text(
+                &sub,
+                chip.X,
+                chip.Y + 27.0 * s,
+                chip.Width,
+                16.0 * s,
+                fonts.reg(2),
+                if active { RED } else { MUTED },
+                StringAlignmentCenter,
+            );
+            layout.hit(Hit::Rec(index), chip);
+        }
+        cy += 58.0 * s;
+        canvas.text(
+            if recording.is_some() {
+                "Tap the card again to stop."
+            } else {
+                "One click · stops after 15 s"
+            },
+            x,
+            cy,
+            w,
+            16.0 * s,
+            fonts.reg(2),
+            if recording.is_some() { RED } else { MUTED },
+            StringAlignmentNear,
+        );
+        cy += 24.0 * s;
+
+        if clip_rows > 0 {
+            canvas.text(
+                "RECENT CLIPS",
+                x,
+                cy,
+                w,
+                18.0 * s,
+                fonts.reg(1),
+                MUTED,
+                StringAlignmentNear,
+            );
+            cy += 18.0 * s;
+            let remove_w = self.action_width(canvas, fonts, "Remove", s);
+            let remove_x = x + w - remove_w;
+            for (offset, clip) in self.clips.iter().rev().take(clip_rows).enumerate() {
+                let index = self.clips.len() - 1 - offset;
+                let label = format!(
+                    "{} · {}",
+                    clip_time(&clip.file),
+                    match clip.category {
+                        RecordCategory::Static => "Background",
+                        RecordCategory::Unwanted => "Unwanted",
+                        RecordCategory::Keep => "Voice",
+                    }
+                );
+                canvas.text(
+                    &label,
+                    x,
+                    cy,
+                    w - remove_w - 58.0 * s,
+                    26.0 * s,
+                    fonts.reg(3),
+                    INK,
+                    StringAlignmentNear,
+                );
+                canvas.text(
+                    &format!("{:.0} s", clip.seconds),
+                    x + w - remove_w - 52.0 * s,
+                    cy,
+                    46.0 * s,
+                    26.0 * s,
+                    fonts.reg(2),
+                    MUTED,
+                    StringAlignmentCenter,
+                );
+                let chip = self.paint_action(
+                    canvas,
+                    fonts,
+                    "Remove",
+                    remove_x,
+                    cy + 1.0 * s,
+                    s,
+                    Hit::RemoveClip(index),
+                );
+                layout.hit(Hit::RemoveClip(index), chip);
+                cy += 26.0 * s;
+            }
+        }
+
+        // Benchmark card
+        let bench_top = record_top + record_h + gap;
+        let card = rect(outer_x, bench_top, outer_w, bench_h);
+        canvas.fill(card, SURFACE, 10.0 * s);
+        canvas.stroke(card, BORDER, 10.0 * s, 1.0 * s);
+        let mut y = bench_top + inner;
+
+        // Benchmark
+        canvas.text(
+            "MODEL CHECK",
+            x,
+            y,
+            w - 110.0 * s,
+            12.0 * s,
+            fonts.reg(1),
+            MUTED,
+            StringAlignmentNear,
+        );
+        let running = self.bench_rx.is_some();
+        let run_label = if running { "Testing…" } else { "Test models" };
+        let run_x = x + w - self.action_width(canvas, fonts, run_label, s);
+        let run = self.paint_action(canvas, fonts, run_label, run_x, y - 6.0 * s, s, Hit::BenchAll);
+        layout.hit(Hit::BenchAll, run);
+        y += 20.0 * s;
+
+        if self.bench_rows.is_empty() {
+            canvas.text(
+                if running {
+                    "Testing…"
+                } else {
+                    "See which model fits your mic best."
+                },
+                x,
+                y,
+                w,
+                18.0 * s,
+                fonts.reg(2),
+                MUTED,
+                StringAlignmentNear,
+            );
+        }
+        for row_data in self.bench_rows.iter().take(5) {
+            canvas.text(
+                &row_data.label,
+                x,
+                y,
+                w * 0.38,
+                20.0 * s,
+                fonts.reg(5),
+                INK,
+                StringAlignmentNear,
+            );
+            let (text, color) = match (&row_data.result, &row_data.error) {
+                (Some(result), _) => (
+                    format!(
+                        "{} · {} · {}",
+                        speed_word(result.realtime_x),
+                        memory_word(result.mem_mb),
+                        gpu_word(result.gpu_pct)
+                    ),
+                    MUTED,
+                ),
+                (None, Some(error)) => (error.chars().take(46).collect(), RED),
+                _ => ("…".to_string(), MUTED),
+            };
+            canvas.text(
+                &text,
+                x + w * 0.38,
+                y,
+                w * 0.62,
+                20.0 * s,
+                fonts.reg(2),
+                color,
+                StringAlignmentNear,
+            );
+            y += 20.0 * s;
+        }
+    }
+
+    /// Searchable model picker popup under the lab's model field.
+    fn paint_model_dropdown(&self, canvas: &Canvas, fonts: &Fonts, s: f32, layout: &mut Layout) {
+        let base = self.model_select_rect;
+        if base.Width <= 0.0 {
+            return;
+        }
+        let filtered = self.filtered_models();
+        let visible = filtered.len().clamp(1, 6);
+        let highlight = self.model_highlight.min(filtered.len().saturating_sub(1));
+        let offset = highlight
+            .saturating_sub(visible - 1)
+            .min(filtered.len().saturating_sub(visible));
+        let row_h = 27.0 * s;
+        let search_h = 28.0 * s;
+        let h = 8.0 * s + search_h + visible as f32 * row_h + 6.0 * s;
+        let y = (base.Y + base.Height + 4.0 * s).min(WINDOW_H * s - h - 16.0 * s);
+        let popup = rect(base.X, y, base.Width, h);
+        layout.model_dropdown_rect = popup;
+        canvas.fill(popup, SURFACE, 10.0 * s);
+        canvas.stroke(popup, BORDER, 10.0 * s, 1.0 * s);
+
+        let field = rect(
+            popup.X + 5.0 * s,
+            popup.Y + 5.0 * s,
+            popup.Width - 10.0 * s,
+            search_h - 6.0 * s,
+        );
+        canvas.fill(field, FIELD, 6.0 * s);
+        let (label, color) = if self.model_filter.trim().is_empty() {
+            ("Search models…".to_string(), MUTED)
+        } else {
+            (self.model_filter.clone(), INK)
+        };
+        canvas.text(
+            &label,
+            field.X + 8.0 * s,
+            field.Y,
+            field.Width - 16.0 * s,
+            field.Height,
+            fonts.reg(2),
+            color,
+            StringAlignmentNear,
+        );
+
+        let mut row_y = popup.Y + 8.0 * s + search_h;
+        if filtered.is_empty() {
+            canvas.text(
+                "No matches",
+                popup.X + 12.0 * s,
+                row_y,
+                popup.Width - 24.0 * s,
+                row_h,
+                fonts.reg(2),
+                MUTED,
+                StringAlignmentNear,
+            );
+            return;
+        }
+        let selected = self.selected_model();
+        for (position, &index) in filtered
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(visible)
+        {
+            let Some(entry) = self.models.get(index) else {
+                continue;
+            };
+            let row = rect(
+                popup.X + 2.0 * s,
+                row_y,
+                popup.Width - 4.0 * s,
+                row_h,
+            );
+            if position == highlight || self.hover == Some(Hit::ModelItem(index)) {
+                canvas.fill(row, SURFACE_HI, 6.0 * s);
+            }
+            canvas.text(
+                &entry.name,
+                row.X + 10.0 * s,
+                row.Y,
+                row.Width - 100.0 * s,
+                row.Height,
+                fonts.reg(5),
+                INK,
+                StringAlignmentNear,
+            );
+            canvas.text(
+                self.model_speed(&entry.id),
+                row.X + row.Width - 96.0 * s,
+                row.Y,
+                40.0 * s,
+                row.Height,
+                fonts.reg(2),
+                MUTED,
+                StringAlignmentCenter,
+            );
+            self.paint_rating(
+                canvas,
+                row.X + row.Width - 48.0 * s,
+                row.Y + row.Height / 2.0,
+                s,
+                entry.quality,
+            );
+            if entry.id == selected {
+                canvas.circle(row.X + row.Width - 58.0 * s, row.Y + row.Height / 2.0, 2.5 * s, GREEN);
+            }
+            layout.hit(Hit::ModelItem(index), row);
+            row_y += row_h;
+        }
+    }
+
+    /// Searchable catalog popup: every downloadable model with its size.
+    fn paint_catalog_dropdown(&self, canvas: &Canvas, fonts: &Fonts, s: f32, layout: &mut Layout) {
+        let base = self.catalog_anchor;
+        if base.Width <= 0.0 {
+            return;
+        }
+        let filtered = self.filtered_catalog();
+        let visible = filtered.len().clamp(1, 6);
+        let highlight = self.catalog_highlight.min(filtered.len().saturating_sub(1));
+        let offset = highlight
+            .saturating_sub(visible - 1)
+            .min(filtered.len().saturating_sub(visible));
+        let row_h = 30.0 * s;
+        let search_h = 28.0 * s;
+        let h = 8.0 * s + search_h + visible as f32 * row_h + 6.0 * s;
+        let y = (base.Y + base.Height + 4.0 * s).min(WINDOW_H * s - h - 16.0 * s);
+        let popup = rect(base.X, y, base.Width, h);
+        layout.catalog_dropdown_rect = popup;
+        canvas.fill(popup, SURFACE, 10.0 * s);
+        canvas.stroke(popup, BORDER, 10.0 * s, 1.0 * s);
+
+        let field = rect(
+            popup.X + 5.0 * s,
+            popup.Y + 5.0 * s,
+            popup.Width - 10.0 * s,
+            search_h - 6.0 * s,
+        );
+        canvas.fill(field, FIELD, 6.0 * s);
+        let (label, color) = if self.catalog_filter.trim().is_empty() {
+            ("Search all models…".to_string(), MUTED)
+        } else {
+            (self.catalog_filter.clone(), INK)
+        };
+        canvas.text(
+            &label,
+            field.X + 8.0 * s,
+            field.Y,
+            field.Width - 16.0 * s,
+            field.Height,
+            fonts.reg(2),
+            color,
+            StringAlignmentNear,
+        );
+
+        let mut row_y = popup.Y + 8.0 * s + search_h;
+        if filtered.is_empty() {
+            canvas.text(
+                "No matches",
+                popup.X + 12.0 * s,
+                row_y,
+                popup.Width - 24.0 * s,
+                row_h,
+                fonts.reg(2),
+                MUTED,
+                StringAlignmentNear,
+            );
+            return;
+        }
+        for (position, &index) in filtered
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(visible)
+        {
+            let item = &self.catalog[index];
+            let installed = noisejd_model::catalog_installed(item);
+            let downloading = self.dn_index == Some(index);
+            let row = rect(
+                popup.X + 2.0 * s,
+                row_y,
+                popup.Width - 4.0 * s,
+                row_h,
+            );
+            if position == highlight || self.hover == Some(Hit::CatalogItem(index)) {
+                canvas.fill(row, SURFACE_HI, 6.0 * s);
+            }
+            canvas.text(
+                item.name,
+                row.X + 10.0 * s,
+                row.Y,
+                row.Width - 190.0 * s,
+                row.Height,
+                fonts.reg(5),
+                if installed { MUTED } else { INK },
+                StringAlignmentNear,
+            );
+            canvas.text(
+                &size_word(item.size),
+                row.X + row.Width - 188.0 * s,
+                row.Y,
+                48.0 * s,
+                row.Height,
+                fonts.reg(2),
+                MUTED,
+                StringAlignmentCenter,
+            );
+            let label = if downloading {
+                let pct = self.dn_progress.load(Ordering::Relaxed) as f64
+                    / item.size.max(1) as f64
+                    * 100.0;
+                format!("{pct:.0}%")
+            } else if installed {
+                "Added".to_string()
+            } else {
+                "Get".to_string()
+            };
+            let chip_x = row.X + row.Width - self.action_width(canvas, fonts, &label, s);
+            let chip = self.paint_action(canvas, fonts, &label, chip_x, row.Y, s, Hit::CatalogItem(index));
+            layout.hit(Hit::CatalogItem(index), chip);
+            row_y += row_h;
+        }
+    }
+
+    fn paint_footer(&self, canvas: &Canvas, fonts: &Fonts, width: f32, s: f32, height: f32) {        let x = PAD * s;
         let w = width - 2.0 * PAD * s;
         let divider_y = height - 62.0 * s;
         canvas.line(x, divider_y, x + w, divider_y, BORDER, 1.0 * s);
+        let label = format!(
+            "{} · {}",
+            self.active_model_name(),
+            self.model_credit(&self.active_model_id())
+        );
         canvas.text(
-            "UL-UNAS model · Nanjing University",
+            &label,
             x,
             divider_y + 8.0 * s,
             w - 80.0 * s,
@@ -1659,6 +3197,56 @@ unsafe fn meter_tracks(hdc: HDC, brush: HBRUSH, width: i32, y: f32, s: f32, leve
     }
 }
 
+/// Plain-language CPU verdict from the benchmark's realtime factor.
+fn speed_word(realtime_x: f64) -> &'static str {
+    if realtime_x >= 60.0 {
+        "Very fast"
+    } else if realtime_x >= 20.0 {
+        "Fast"
+    } else if realtime_x >= 6.0 {
+        "OK"
+    } else {
+        "Slow"
+    }
+}
+
+/// Plain-language memory verdict from the model's footprint.
+fn memory_word(mb: f64) -> &'static str {
+    if mb < 24.0 {
+        "tiny memory"
+    } else if mb < 96.0 {
+        "light memory"
+    } else if mb < 256.0 {
+        "some memory"
+    } else {
+        "heavy memory"
+    }
+}
+
+/// `18:30` out of `20261215-183001-unwanted.wav`.
+fn clip_time(file: &str) -> String {
+    match (file.get(9..11), file.get(11..13)) {
+        (Some(hour), Some(minute)) => format!("{hour}:{minute}"),
+        _ => String::new(),
+    }
+}
+
+/// `0.8 MB` / `512 KB` for catalog rows.
+fn size_word(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else {
+        format!("{:.0} KB", bytes as f64 / 1000.0)
+    }
+}
+
+fn gpu_word(gpu: Option<f64>) -> String {
+    match gpu {
+        Some(pct) if pct >= 0.5 => format!("GPU {pct:.0}%"),
+        _ => "CPU only".to_string(),
+    }
+}
+
 fn scale_for(hwnd: HWND) -> f32 {
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
@@ -1750,6 +3338,18 @@ unsafe extern "system" fn wndproc(
                 }
                 LRESULT(0)
             }
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if !ch.is_control() {
+                        app.on_search_char(ch);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                app.on_search_key(wparam.0 as u32);
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -1764,7 +3364,7 @@ unsafe extern "system" fn wndproc(
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point);
                 let in_buttons = point.y >= 0
                     && point.y < (TITLEBAR_H * app.scale) as i32
-                    && point.x >= (WINDOW_W * app.scale) as i32 - (86.0 * app.scale) as i32;
+                    && point.x >= (TITLE_ACTIONS_X * app.scale) as i32;
                 if point.y >= 0
                     && point.y < (TITLEBAR_H * app.scale) as i32
                     && !in_buttons
@@ -1823,9 +3423,10 @@ fn register_class(instance: HINSTANCE) {
 }
 
 /// Runs the native shell until the user quits from the tray.
-pub fn run(audio_enabled: bool, start_hidden: bool) -> Result<(), String> {
+pub fn run(audio_enabled: bool, start_hidden: bool, start_lab: bool) -> Result<(), String> {
     let settings = Settings::load();
     let mut app = Box::new(Native::new(settings, audio_enabled, start_hidden));
+    app.lab = start_lab;
 
     let instance = unsafe { GetModuleHandleW(None) }.map_err(|error| error.message())?;
     let instance = HINSTANCE(instance.0);

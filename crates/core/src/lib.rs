@@ -20,13 +20,47 @@ pub const SCHEMA: u32 = 1;
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum Cleanup {
-    /// Model only: natural room tone survives.
+    /// Model plus a −6 dB floor between words: natural, still quiet.
     Light = 0,
-    /// Model plus a gentle expander on non-speech frames.
+    /// Model plus a −16 dB residual gate on non-speech.
     #[default]
     Standard = 1,
-    /// Model plus a deep expander: silence between words is silent.
+    /// Model plus a −28 dB residual gate: silence between words is silent.
     Strong = 2,
+}
+
+/// What a captured dataset clip is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum RecordCategory {
+    /// Stationary microphone self-noise / hiss.
+    Static = 1,
+    /// Noise that should be removed (typing, fans, chatter).
+    Unwanted = 2,
+    /// Sound that must survive suppression (your voice).
+    Keep = 3,
+}
+
+impl RecordCategory {
+    /// Lowercase label used in file names and the dataset index.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Unwanted => "unwanted",
+            Self::Keep => "keep",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`] (`0` and unknown values mean "off").
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Static),
+            2 => Some(Self::Unwanted),
+            3 => Some(Self::Keep),
+            _ => None,
+        }
+    }
 }
 
 /// Everything the app remembers between launches.
@@ -53,6 +87,9 @@ pub struct Settings {
     /// Last window position in points (top-left).
     #[serde(default)]
     pub window_pos: Option<[f32; 2]>,
+    /// Registry id of the suppression model (`None` = built-in).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn default_buffer() -> u32 {
@@ -69,6 +106,7 @@ impl Default for Settings {
             cleanup: Cleanup::default(),
             start_with_windows: false,
             window_pos: None,
+            model: None,
         }
     }
 }

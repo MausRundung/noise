@@ -13,9 +13,11 @@
 //! 1. A 3:1 polyphase decimator into the model's 16 kHz rate.
 //! 2. The model, invoked through tract (pure Rust, no runtime DLL).
 //! 3. 3:1 interpolation back to 48 kHz.
-//! 4. An optional downward expander driven by the model's own mask, so
-//!    pauses are silent instead of carrying a noise bed. [`Cleanup`] sets how
-//!    deep it goes; the hangover keeps it off speech.
+//! 4. A residual gate driven by the model's mask *and* the dry level above
+//!    the tracked noise floor, so pauses are silent instead of carrying the
+//!    model's noise bed. [`Cleanup`] sets how deep it goes (Light −6 dB,
+//!    Standard −16 dB, Strong −28 dB); the hangover keeps it off speech, and
+//!    the gate only opens when both the mask and the level say "speech".
 //! 5. A slow loudness matcher: speech power out is kept equal to speech power
 //!    in, so suppression never changes the level.
 //!
@@ -23,35 +25,22 @@
 //! as the model path so toggling never shifts timing.
 
 use std::collections::VecDeque;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use noisejd_core::Cleanup;
+use noisejd_model::{FrameSpec, SAMPLE_RATE, Window};
 use realfft::num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
-use tract_onnx::prelude::*;
+use tract_onnx::prelude::Tensor;
 
 /// Engine frame: 10 ms at 48 kHz.
 pub const FRAME_SIZE: usize = 480;
 
-const MODEL_RATE: usize = 16_000;
-const HOP: usize = 256; // 16 ms at 16 kHz
-const N_FFT: usize = 512;
-const BINS: usize = N_FFT / 2 + 1;
-
-/// The model's recurrent caches, flattened as in the streaming export.
-const CONV_CACHE: usize = 5358;
-const TFA_CACHE: usize = 402;
-const INTER_CACHE: usize = 1056;
-
-/// Frames (16 ms each) the loudness matcher ignores after start-up, while the
-/// model's recurrent state settles.
+/// Frames the loudness matcher ignores after start-up, while the model's
+/// recurrent state settles.
 const MATCH_WARMUP_FRAMES: u32 = 50;
-/// STFT + FIFO delay of the 16 kHz path, in 48 kHz samples: two hops of the
-/// 512-point window plus the output FIFO's working length. The dry path is
-/// delayed by the same amount so bypass is time-aligned.
+/// Output FIFO working length, in 48 kHz samples.
 const FIFO_PREFILL: usize = 960;
-pub const DELAY: usize = HOP * 3 * 2 + FIFO_PREFILL; // 2496 (52 ms)
 
 /// Input power this far above the tracked noise floor counts as speech for the
 /// loudness matcher.
@@ -64,34 +53,30 @@ const MATCH_GAIN_SMOOTHING: f32 = 0.048;
 const MATCH_MIN_GAIN: f32 = 0.25;
 const MATCH_MAX_GAIN: f32 = 4.0;
 
-const MODEL_BYTES: &[u8] = include_bytes!("../assets/ulunas/ulunas_stream_simple.onnx");
-
-fn load_model() -> TractResult<Arc<TypedRunnableModel>> {
-    let mut cursor = Cursor::new(MODEL_BYTES);
-    tract_onnx::onnx()
-        .model_for_read(&mut cursor)?
-        .into_optimized()?
-        .into_runnable()
-}
-
-/// Streaming UL-UNAS wrapper behind the engine's 48 kHz, 480-sample API.
+/// Streaming model wrapper behind the engine's 48 kHz, 480-sample API.
+///
+/// The STFT sizes, window, hop and model rate all come from the model's own
+/// [`FrameSpec`], so UL-UNAS, GTCRN, FastEnhancer and DPDFNet run through the
+/// same chain. Models at 48 kHz skip the resampler entirely.
 pub struct Denoiser {
-    model: Arc<TypedRunnableModel>,
-    conv_cache: Tensor,
-    tfa_cache: Tensor,
-    inter_cache: Tensor,
-    decimator: Decimator,
-    interpolator: Interpolator,
-    /// 48 kHz input not yet formed into a 16 ms model hop.
+    model: noisejd_model::Loaded,
+    caches: Vec<Tensor>,
+    spec: FrameSpec,
+    /// 48 kHz samples per model hop (3:1 when the model runs at 16 kHz).
+    chunk48: usize,
+    decimator: Option<Decimator>,
+    interpolator: Option<Interpolator>,
+    /// 48 kHz input not yet formed into a model hop.
     in48: Vec<f32>,
     /// Wet output waiting for the 48 kHz puller.
     out48: VecDeque<f32>,
-    /// Dry input, held back by [`DELAY`] so bypass matches the wet timing.
+    /// Dry input, held back by [`Denoiser::delay`] so bypass matches the wet
+    /// timing.
     dry48: VecDeque<f32>,
     stft: Stft,
     ola: Ola,
-    /// The decimated hop that the next synthesis block will correspond to.
-    prev_hop: [f32; HOP],
+    /// The model hop that the next synthesis block will correspond to.
+    prev_hop: Vec<f32>,
     have_prev: bool,
     gate: Expander,
     level: LevelMatcher,
@@ -100,28 +85,46 @@ pub struct Denoiser {
     bypass: bool,
     frames: u32,
     vad_floor: f32,
+    /// Fast-tracking floor for the residual gate (10 ms - 1 s).
+    gate_floor: f32,
+    /// Model mask of the hop the next emitted block belongs to.
+    prev_vad: f32,
     last_vad: f32,
     last_silent: bool,
 }
 
 impl Denoiser {
-    /// Creates the model and the clean-up chain. The embedded model is a build
+    /// Loads the compiled-in checkpoint. The embedded model is a build
     /// artifact; a load failure is fatal rather than a runtime condition.
     pub fn new(cleanup: Cleanup) -> Self {
-        let model = load_model().expect("UL-UNAS model loads");
+        let model = noisejd_model::resolve(None).expect("UL-UNAS model loads");
+        Self::with_model(model, cleanup)
+    }
+
+    /// Wraps an already validated model (built-in or user supplied).
+    pub fn with_model(model: noisejd_model::Loaded, cleanup: Cleanup) -> Self {
+        let spec = model.spec();
+        let caches = model.new_caches();
+        let ratio = 48_000 / spec.rate;
+        let chunk48 = spec.hop * ratio;
+        let delay = chunk48 * 2 + FIFO_PREFILL;
+        let (decimator, interpolator) = if ratio == 1 {
+            (None, None)
+        } else {
+            (Some(Decimator::new()), Some(Interpolator::new()))
+        };
         Self {
-            model,
-            conv_cache: Tensor::from(tract_ndarray::Array2::<f32>::zeros((1, CONV_CACHE))),
-            tfa_cache: Tensor::from(tract_ndarray::Array2::<f32>::zeros((1, TFA_CACHE))),
-            inter_cache: Tensor::from(tract_ndarray::Array2::<f32>::zeros((1, INTER_CACHE))),
-            decimator: Decimator::new(),
-            interpolator: Interpolator::new(),
-            in48: Vec::with_capacity(3 * HOP),
+            spec,
+            chunk48,
+            decimator,
+            interpolator,
+            caches,
+            in48: Vec::with_capacity(chunk48),
             out48: VecDeque::from(vec![0.0; FIFO_PREFILL]),
-            dry48: VecDeque::from(vec![0.0; DELAY]),
-            stft: Stft::new(),
-            ola: Ola::new(),
-            prev_hop: [0.0; HOP],
+            dry48: VecDeque::from(vec![0.0; delay]),
+            stft: Stft::new(spec.n_fft, spec.hop, spec.window),
+            ola: Ola::new(spec.n_fft, spec.hop, spec.window),
+            prev_hop: vec![0.0; spec.hop],
             have_prev: false,
             gate: Expander::new(),
             level: LevelMatcher::new(),
@@ -130,9 +133,28 @@ impl Denoiser {
             bypass: false,
             frames: 0,
             vad_floor: 0.0,
+            gate_floor: 0.0,
+            prev_vad: 0.0,
             last_vad: 0.0,
             last_silent: false,
+            model,
         }
+    }
+
+    /// STFT settings of the model in use.
+    pub fn spec(&self) -> FrameSpec {
+        self.spec
+    }
+
+    /// Total latency of the wet path in 48 kHz samples; the dry path is held
+    /// back by the same amount so bypass is time-aligned.
+    pub fn delay(&self) -> usize {
+        self.chunk48 * 2 + FIFO_PREFILL
+    }
+
+    /// Id of the model in use (registry id).
+    pub fn model_id(&self) -> &str {
+        self.model.id()
     }
 
     /// Current loudness-matching gain (1.0 = unchanged).
@@ -178,8 +200,8 @@ impl Denoiser {
     pub fn process(&mut self, frame: &[f32; FRAME_SIZE], out: &mut [f32; FRAME_SIZE]) {
         self.dry48.extend(frame);
         self.in48.extend_from_slice(frame);
-        while self.in48.len() >= 3 * HOP {
-            let chunk: Vec<f32> = self.in48.drain(..3 * HOP).collect();
+        while self.in48.len() >= self.chunk48 {
+            let chunk: Vec<f32> = self.in48.drain(..self.chunk48).collect();
             self.run_hop(&chunk);
         }
         // Both FIFOs are pulled every sample so they stay rate-matched even
@@ -191,10 +213,14 @@ impl Denoiser {
         }
     }
 
-    /// Runs one 16 ms hop: 768 samples in at 48 kHz -> 768 samples out.
+    /// Runs one model hop: `chunk48` samples in at 48 kHz -> the same number
+    /// out through the output FIFO.
     fn run_hop(&mut self, chunk: &[f32]) {
-        let mut hop = [0.0f32; HOP];
-        self.decimator.process(chunk, &mut hop);
+        let mut hop = vec![0.0f32; self.spec.hop];
+        match &mut self.decimator {
+            Some(decimator) => decimator.process(chunk, &mut hop),
+            None => hop.copy_from_slice(chunk),
+        }
         self.stft.push_hop(&hop);
         self.last_vad = self.model_frame();
         self.last_silent = self.last_vad < 0.02;
@@ -203,6 +229,25 @@ impl Denoiser {
         let dry_ms = mean_square(&self.prev_hop);
         let emitted = self.ola.push(&self.stft.synth_frame());
         let wet_ms = emitted.as_ref().map(|block| mean_square(block)).unwrap_or(0.0);
+
+        // Gate-side noise floor: fast down, slow up, so syllable dips keep it
+        // at the true room-noise level.
+        if self.have_prev {
+            if self.gate_floor <= 0.0 {
+                self.gate_floor = dry_ms.max(1e-12);
+            } else if dry_ms < self.gate_floor {
+                self.gate_floor += (dry_ms - self.gate_floor) * 0.1;
+            } else {
+                self.gate_floor += (dry_ms - self.gate_floor) * 0.0005;
+            }
+        }
+        // How far the (aligned) dry hop rises above the floor: 0 at the floor,
+        // 1 from ~6 dB up. Hiss alone never opens this.
+        let energy_open = if self.gate_floor > 0.0 {
+            ((dry_ms / self.gate_floor - 1.0) / (VAD_MARGIN - 1.0)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
 
         if self.frames >= MATCH_WARMUP_FRAMES && self.have_prev {
             if self.vad_floor <= 0.0 {
@@ -216,7 +261,7 @@ impl Denoiser {
             // tracked floor *and* the model must see voice. Transient room noise
             // clears the floor check but not the mask, and must not ratchet the
             // makeup up in a quiet room.
-            if self.last_vad > 0.5
+            if self.prev_vad > 0.5
                 && dry_ms > self.vad_floor * VAD_MARGIN
                 && dry_ms > 1e-9
             {
@@ -224,26 +269,37 @@ impl Denoiser {
             }
         }
 
-        let target = target_gain(self.cleanup, self.last_vad);
+        let target = target_gain(self.cleanup, energy_open, self.prev_vad);
         let gate_start = self.gate.gain;
         self.gate.update(target);
-        let gate_step = (self.gate.gain - gate_start) / (3 * HOP - 1) as f32;
+        let gate_step = (self.gate.gain - gate_start) / (self.chunk48 - 1).max(1) as f32;
         let makeup_start = self.makeup_last;
         let makeup_end = self.level.gain();
         self.makeup_last = makeup_end;
-        let makeup_step = (makeup_end - makeup_start) / (3 * HOP - 1) as f32;
+        let makeup_step = (makeup_end - makeup_start) / (self.chunk48 - 1).max(1) as f32;
 
         if let Some(block) = emitted {
-            self.interpolator.process(&block, &mut |i, sample| {
-                let gain = (gate_start + gate_step * i as f32) * (makeup_start + makeup_step * i as f32);
-                self.out48.push_back((sample * gain).clamp(-1.0, 1.0));
-            });
+            let out48 = &mut self.out48;
+            let mut push = |index: usize, sample: f32| {
+                let gain = (gate_start + gate_step * index as f32)
+                    * (makeup_start + makeup_step * index as f32);
+                out48.push_back((sample * gain).clamp(-1.0, 1.0));
+            };
+            match &mut self.interpolator {
+                Some(interpolator) => interpolator.process(&block, &mut push),
+                None => {
+                    for (index, &sample) in block.iter().enumerate() {
+                        push(index, sample);
+                    }
+                }
+            }
         } else {
             // First frame: the block before it does not exist. The FIFO
             // prefill covers this hop.
         }
 
-        self.prev_hop = hop;
+        self.prev_hop.copy_from_slice(&hop);
+        self.prev_vad = self.last_vad;
         self.have_prev = true;
         self.frames += 1;
     }
@@ -251,55 +307,23 @@ impl Denoiser {
     /// Runs the network on the current spectrum and fills the synthesis
     /// spectrum. Returns the mean mask value of the frame.
     fn model_frame(&mut self) -> f32 {
-        let Self {
-            model,
-            conv_cache,
-            tfa_cache,
-            inter_cache,
-            stft,
-            ..
-        } = self;
-        let spectrum: Vec<Complex32> = stft.spectrum().to_vec();
-        let mut mix = Vec::with_capacity(BINS * 2);
+        let bins = self.model.bins();
+        let spectrum: Vec<Complex32> = self.stft.spectrum().to_vec();
+        let mut mix = Vec::with_capacity(bins * 2);
         for value in &spectrum {
             mix.push(value.re);
             mix.push(value.im);
         }
-        let mix = tract_ndarray::Array4::<f32>::from_shape_vec((1, BINS, 1, 2), mix)
-            .expect("spectrum shape");
-        let conv = std::mem::replace(
-            conv_cache,
-            Tensor::from(tract_ndarray::Array2::<f32>::zeros((1, CONV_CACHE))),
-        );
-        let tfa = std::mem::replace(
-            tfa_cache,
-            Tensor::from(tract_ndarray::Array2::<f32>::zeros((1, TFA_CACHE))),
-        );
-        let inter = std::mem::replace(
-            inter_cache,
-            Tensor::from(tract_ndarray::Array2::<f32>::zeros((1, INTER_CACHE))),
-        );
-        let outputs = model
-            .run(tvec![
-                Tensor::from(mix).into(),
-                conv.into(),
-                tfa.into(),
-                inter.into(),
-            ])
-            .expect("UL-UNAS frame runs");
-        *conv_cache = outputs[1].clone().into_tensor();
-        *tfa_cache = outputs[2].clone().into_tensor();
-        *inter_cache = outputs[3].clone().into_tensor();
-
-        let enh = outputs[0]
-            .to_plain_array_view::<f32>()
-            .expect("enhanced spectrum");
+        let enhanced = self
+            .model
+            .run(&mix, &mut self.caches)
+            .expect("model runs one frame");
         let mut mask_sum = 0.0f32;
         let mut mask_count = 0usize;
-        let synth = stft.synth_frame_mut();
+        let synth = self.stft.synth_frame_mut();
         for (bin, target) in synth.iter_mut().enumerate() {
-            let re = enh[[0, bin, 0, 0]];
-            let im = enh[[0, bin, 0, 1]];
+            let re = enhanced[bin * 2];
+            let im = enhanced[bin * 2 + 1];
             let input = spectrum[bin].norm();
             if input > 1e-6 {
                 mask_sum += (re * re + im * im).sqrt() / input;
@@ -358,12 +382,12 @@ impl Decimator {
         }
     }
 
-    fn process(&mut self, input: &[f32], out: &mut [f32; HOP]) {
+    fn process(&mut self, input: &[f32], out: &mut [f32]) {
         let mut written = 0;
         for &sample in input {
             self.hist.push_front(sample);
             self.hist.pop_back();
-            if self.phase == 0 && written < HOP {
+            if self.phase == 0 && written < out.len() {
                 let mut acc = 0.0f32;
                 for (tap, value) in self.taps.iter().zip(self.hist.iter()) {
                     acc += tap * value;
@@ -386,7 +410,7 @@ impl Interpolator {
     fn new() -> Self {
         const TAPS: usize = 16;
         let delay = (TAPS - 1) as f32 / 2.0;
-        let fc = 7_400.0 / MODEL_RATE as f32;
+        let fc = 7_400.0 / SAMPLE_RATE as f32;
         let mut phases = [vec![0.0; TAPS], vec![0.0; TAPS], vec![0.0; TAPS]];
         for (p, taps) in phases.iter_mut().enumerate() {
             for (k, tap) in taps.iter_mut().enumerate() {
@@ -410,7 +434,7 @@ impl Interpolator {
         }
     }
 
-    fn process(&mut self, input: &[f32; HOP], emit: &mut impl FnMut(usize, f32)) {
+    fn process(&mut self, input: &[f32], emit: &mut impl FnMut(usize, f32)) {
         let mut index = 0;
         for &sample in input {
             self.hist.push_front(sample);
@@ -427,8 +451,34 @@ impl Interpolator {
     }
 }
 
-/// Analysis/synthesis STFT state for the 16 kHz path.
+/// Analysis/synthesis window samples.
+fn window_samples(kind: Window, len: usize) -> Vec<f32> {
+    match kind {
+        Window::Vorbis => {
+            let half = len as f32 / 2.0;
+            (0..len)
+                .map(|n| {
+                    let inner = (0.5 * std::f32::consts::PI * (n as f32 + 0.5) / half).sin();
+                    (0.5 * std::f32::consts::PI * inner * inner).sin()
+                })
+                .collect()
+        }
+        Window::Hann | Window::SqrtHann => {
+            let hann: Vec<f32> = (0..len)
+                .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / len as f32).cos())
+                .collect();
+            if kind == Window::SqrtHann {
+                hann.iter().map(|value| value.max(0.0).sqrt()).collect()
+            } else {
+                hann
+            }
+        }
+    }
+}
+
+/// Analysis/synthesis STFT state for the model's frame spec.
 struct Stft {
+    hop: usize,
     hist: Vec<f32>,
     window: Vec<f32>,
     forward: Arc<dyn RealToComplex<f32>>,
@@ -439,27 +489,27 @@ struct Stft {
 }
 
 impl Stft {
-    fn new() -> Self {
+    fn new(n_fft: usize, hop: usize, kind: Window) -> Self {
         let mut planner = RealFftPlanner::<f32>::new();
-        let forward = planner.plan_fft_forward(N_FFT);
-        let inverse = planner.plan_fft_inverse(N_FFT);
-        let window: Vec<f32> = (0..N_FFT)
-            .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / N_FFT as f32).cos())
-            .collect();
+        let forward = planner.plan_fft_forward(n_fft);
+        let inverse = planner.plan_fft_inverse(n_fft);
         Self {
-            hist: vec![0.0; N_FFT],
-            window,
+            hop,
+            hist: vec![0.0; n_fft],
+            window: window_samples(kind, n_fft),
             forward,
             inverse,
-            spectrum: vec![Complex32::new(0.0, 0.0); BINS],
-            synth: vec![Complex32::new(0.0, 0.0); BINS],
-            time: vec![0.0; N_FFT],
+            spectrum: vec![Complex32::new(0.0, 0.0); n_fft / 2 + 1],
+            synth: vec![Complex32::new(0.0, 0.0); n_fft / 2 + 1],
+            time: vec![0.0; n_fft],
         }
     }
 
-    fn push_hop(&mut self, hop: &[f32; HOP]) {
-        self.hist.copy_within(HOP.., 0);
-        self.hist[N_FFT - HOP..].copy_from_slice(hop);
+    fn push_hop(&mut self, hop: &[f32]) {
+        debug_assert_eq!(hop.len(), self.hop);
+        let n_fft = self.hist.len();
+        self.hist.copy_within(self.hop.., 0);
+        self.hist[n_fft - self.hop..].copy_from_slice(hop);
         for (slot, &sample) in self.time.iter_mut().zip(&self.hist) {
             *slot = sample;
         }
@@ -479,13 +529,21 @@ impl Stft {
         &mut self.synth
     }
 
-    /// Inverse of the current synthesis spectrum: 512 samples, 1/N scaled and
-    /// windowed.
+    /// Inverse of the current synthesis spectrum: one window, 1/N scaled and
+    /// windowed again.
     fn synth_frame(&mut self) -> Vec<f32> {
+        // Real-input FFTs require DC and Nyquist to be purely real; some
+        // models (DPDFNet) do not enforce it themselves.
+        if let Some(first) = self.synth.first_mut() {
+            first.im = 0.0;
+        }
+        if let Some(last) = self.synth.last_mut() {
+            last.im = 0.0;
+        }
         self.inverse
             .process(&mut self.synth, &mut self.time)
             .expect("inverse FFT");
-        let scale = 1.0 / N_FFT as f32;
+        let scale = 1.0 / self.time.len() as f32;
         self.time
             .iter()
             .zip(&self.window)
@@ -494,45 +552,54 @@ impl Stft {
     }
 }
 
-/// Overlap-add of the windowed synthesis frames; emits one hop per frame.
+/// Overlap-add of the windowed synthesis frames; emits one hop per frame once
+/// enough frames overlap the current hop.
 struct Ola {
-    acc: [f32; HOP],
-    envelope: [f32; HOP],
-    first: bool,
+    hop: usize,
+    acc: Vec<f32>,
+    envelope: Vec<f32>,
+    warm: usize,
 }
 
 impl Ola {
-    fn new() -> Self {
-        let window: Vec<f32> = (0..N_FFT)
-            .map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / N_FFT as f32).cos())
+    fn new(n_fft: usize, hop: usize, kind: Window) -> Self {
+        let window = window_samples(kind, n_fft);
+        let envelope = (0..hop)
+            .map(|n| {
+                window
+                    .iter()
+                    .skip(n)
+                    .step_by(hop)
+                    .map(|w| w * w)
+                    .sum::<f32>()
+            })
             .collect();
-        let mut envelope = [0.0f32; HOP];
-        for (n, value) in envelope.iter_mut().enumerate() {
-            *value = window[n] * window[n] + window[n + HOP] * window[n + HOP];
-        }
         Self {
-            acc: [0.0; HOP],
+            hop,
+            acc: vec![0.0; n_fft],
             envelope,
-            first: true,
+            warm: 0,
         }
     }
 
-    fn push(&mut self, frame: &[f32]) -> Option<[f32; HOP]> {
-        debug_assert_eq!(frame.len(), N_FFT);
-        for (slot, &sample) in self.acc.iter_mut().zip(&frame[..HOP]) {
+    fn push(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
+        debug_assert_eq!(frame.len(), self.acc.len());
+        for (slot, &sample) in self.acc.iter_mut().zip(frame) {
             *slot += sample;
         }
-        if self.first {
-            self.first = false;
-            self.acc.copy_from_slice(&frame[HOP..]);
-            return None;
-        }
-        let mut out = [0.0f32; HOP];
-        for (o, (acc, env)) in out.iter_mut().zip(self.acc.iter().zip(&self.envelope)) {
-            *o = *acc / env.max(1e-9);
-        }
-        self.acc.copy_from_slice(&frame[HOP..]);
-        Some(out)
+        self.warm += 1;
+        let out = if self.warm * self.hop >= self.acc.len() {
+            let block = (0..self.hop)
+                .map(|n| self.acc[n] / self.envelope[n].max(1e-9))
+                .collect();
+            Some(block)
+        } else {
+            None
+        };
+        let n_fft = self.acc.len();
+        self.acc.copy_within(self.hop.., 0);
+        self.acc[n_fft - self.hop..].fill(0.0);
+        out
     }
 }
 
@@ -627,20 +694,28 @@ impl LevelMatcher {
     }
 }
 
-/// Gate target from the model's mask.
-fn target_gain(cleanup: Cleanup, mask: f32) -> f32 {
+/// Residual gate target.
+///
+/// The model removes most noise but keeps a floor; this gate mutes that floor
+/// in pauses. Both signals must indicate speech for the gate to open: the
+/// model mask and the dry level above the tracked noise floor. A model whose
+/// mask stays open on hiss therefore can no longer hold the gate open; steady
+/// noise never rises over the floor and stays gated.
+fn target_gain(cleanup: Cleanup, energy_open: f32, mask: f32) -> f32 {
     let (close, open, floor_db) = match cleanup {
-        Cleanup::Light => return 1.0,
-        Cleanup::Standard => (0.20, 0.60, -8.0),
-        Cleanup::Strong => (0.30, 0.70, -18.0),
+        Cleanup::Light => (0.15, 0.50, -6.0),
+        Cleanup::Standard => (0.20, 0.60, -16.0),
+        Cleanup::Strong => (0.30, 0.70, -28.0),
     };
-    let openness = ((mask - close) / (open - close)).clamp(0.0, 1.0);
+    let mask_open = ((mask - close) / (open - close)).clamp(0.0, 1.0);
+    let openness = energy_open * mask_open;
     10f32.powf(floor_db * (1.0 - openness) / 20.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noisejd_model::{BINS, HOP, N_FFT};
 
     fn rms(samples: &[f32]) -> f32 {
         let sum: f32 = samples.iter().map(|s| s * s).sum();
@@ -693,39 +768,22 @@ mod tests {
 
     #[test]
     fn model_matches_onnx_runtime_reference() {
-        let mix: Vec<f32> = include_bytes!("../assets/ulunas/parity_mix.bin")
+        let (mix_bytes, reference_bytes) = noisejd_model::builtin_parity();
+        let mix: Vec<f32> = mix_bytes
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
-        let reference: Vec<f32> = include_bytes!("../assets/ulunas/parity_out.bin")
+        let reference: Vec<f32> = reference_bytes
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
-        let model = load_model().expect("model loads");
-        let mut conv = Tensor::from(tract_ndarray::Array2::<f32>::zeros((1, CONV_CACHE)));
-        let mut tfa = Tensor::from(tract_ndarray::Array2::<f32>::zeros((1, TFA_CACHE)));
-        let mut inter = Tensor::from(tract_ndarray::Array2::<f32>::zeros((1, INTER_CACHE)));
+        let model = noisejd_model::resolve(None).expect("model loads");
+        let mut caches = model.new_caches();
         let frames = mix.len() / (BINS * 2);
         for frame in 0..frames {
-            let values = mix[frame * BINS * 2..(frame + 1) * BINS * 2].to_vec();
-            let mix = tract_ndarray::Array4::<f32>::from_shape_vec((1, BINS, 1, 2), values)
-                .expect("shape");
-            let outputs = model
-                .run(tvec![
-                    Tensor::from(mix).into(),
-                    conv.into(),
-                    tfa.into(),
-                    inter.into(),
-                ])
-                .expect("runs");
-            conv = outputs[1].clone().into_tensor();
-            tfa = outputs[2].clone().into_tensor();
-            inter = outputs[3].clone().into_tensor();
-            let enh = outputs[0]
-                .to_plain_array_view::<f32>()
-                .expect("output");
-            let flat = enh.as_slice().expect("contiguous");
-            for (i, &value) in flat.iter().enumerate() {
+            let values = &mix[frame * BINS * 2..(frame + 1) * BINS * 2];
+            let enhanced = model.run(values, &mut caches).expect("runs");
+            for (i, &value) in enhanced.iter().enumerate() {
                 let expected = reference[frame * BINS * 2 + i];
                 assert!(
                     (value - expected).abs() < 1e-4,
@@ -745,7 +803,7 @@ mod tests {
                 .collect();
             let mut out = Vec::new();
             for chunk in input.chunks_exact(768) {
-                let mut hop = [0.0f32; HOP];
+                let mut hop = vec![0.0f32; HOP];
                 decimator.process(chunk, &mut hop);
                 out.extend_from_slice(&hop);
             }
@@ -760,8 +818,8 @@ mod tests {
 
     #[test]
     fn stft_roundtrip_reconstructs() {
-        let mut stft = Stft::new();
-        let mut ola = Ola::new();
+        let mut stft = Stft::new(N_FFT, HOP, Window::Hann);
+        let mut ola = Ola::new(N_FFT, HOP, Window::Hann);
         let mut seed = 0x9E37_79B9u32;
         let input: Vec<f32> = (0..HOP * 40)
             .map(|_| {
@@ -800,14 +858,29 @@ mod tests {
         let mut denoiser = Denoiser::new(Cleanup::Standard);
         denoiser.set_bypass(true);
         let output = run(&mut denoiser, &input);
+        let delay = denoiser.delay();
         for i in 0..output.len() {
-            let expected = if i >= DELAY { input[i - DELAY] } else { 0.0 };
+            let expected = if i >= delay { input[i - delay] } else { 0.0 };
             assert!(
                 (output[i] - expected).abs() < 1e-6,
                 "sample {i}: {} vs {expected}",
                 output[i]
             );
         }
+    }
+
+    #[test]
+    fn residual_gate_needs_both_signals() {
+        // Hiss: mask open but level at the floor -> floor gain per preset.
+        assert!((target_gain(Cleanup::Light, 0.0, 0.9) - 0.5012).abs() < 1e-3);
+        assert!((target_gain(Cleanup::Standard, 0.0, 0.9) - 0.1585).abs() < 1e-3);
+        assert!((target_gain(Cleanup::Strong, 0.0, 0.9) - 0.0398).abs() < 1e-3);
+        // Speech: both signals high -> fully open.
+        for cleanup in [Cleanup::Light, Cleanup::Standard, Cleanup::Strong] {
+            assert!((target_gain(cleanup, 1.0, 0.9) - 1.0).abs() < 1e-6);
+        }
+        // Loud but the model sees no voice (keyboard burst): stays gated.
+        assert!(target_gain(Cleanup::Standard, 1.0, 0.05) < 0.2);
     }
 
     #[test]

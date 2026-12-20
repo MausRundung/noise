@@ -6,6 +6,8 @@ license.workspace = true
 description = "Noise JD — WASAPI capture, UL-UNAS suppression and virtual-cable output"
 
 [dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 realfft = "3"
 tract-onnx = "0.23"
@@ -22,6 +24,10 @@ windows = { version = "0.62.2", features = [
     "Win32_Devices_Properties",
     "Win32_Devices_FunctionDiscovery",
     "Win32_System_Variant",
+    "Win32_System_SystemInformation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Performance",
     "Win32_Security",
 ] }
 noisejd-core = { path = "../core" }
+noisejd-model = { path = "../model" }

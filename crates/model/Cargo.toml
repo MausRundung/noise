@@ -1,0 +1,17 @@
+[package]
+name = "noisejd-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Noise JD — runtime denoiser model registry and validation"
+
+[dependencies]
+noisejd-core = { path = "../core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tract-onnx = "0.23"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+] }

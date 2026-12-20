@@ -14,11 +14,12 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use noisejd_core::Cleanup;
+use noisejd_core::{Cleanup, RecordCategory};
 use thiserror::Error;
 
 use crate::denoise::Denoiser;
 use crate::level::LevelMeter;
+use crate::recorder;
 use crate::resample::Resampler;
 use crate::ring::AudioRing;
 use crate::{FRAME, RATE};
@@ -61,6 +62,12 @@ pub enum AudioError {
     /// Opening the devices took too long.
     #[error("timed out opening audio devices")]
     Timeout,
+    /// The selected suppression model is missing or invalid.
+    #[error("model: {0}")]
+    Model(String),
+    /// A dataset recording could not be started or written.
+    #[error("recording: {0}")]
+    Recording(String),
 }
 
 /// An enumerated audio endpoint.
@@ -85,6 +92,8 @@ pub struct StartConfig {
     pub output: Option<String>,
     /// Requested period in samples at 48 kHz (240 / 480 / 960).
     pub buffer_samples: u32,
+    /// Registry id of the suppression model (`None` = built-in).
+    pub model: Option<String>,
 }
 
 impl StartConfig {
@@ -112,6 +121,10 @@ pub struct Status {
     pub opened_input: Option<String>,
     /// Name of the open render device.
     pub opened_output: Option<String>,
+    /// Registry id of the running suppression model.
+    pub model: Option<String>,
+    /// Active capture label (`None` = not recording).
+    pub recording: Option<RecordCategory>,
 }
 
 /// Commands handled by the control thread.
@@ -120,6 +133,8 @@ enum Command {
     Stop,
     TestTone,
     Enumerate,
+    Record(RecordCategory),
+    StopRecord,
     Shutdown,
 }
 
@@ -130,6 +145,12 @@ struct Shared {
     cleanup: AtomicU8,
     tone_frames: AtomicU32,
     underruns: AtomicU64,
+    /// Active recording category (`0` = off), set by the control thread.
+    record: AtomicU8,
+    /// Dry 48 kHz samples captured since the clip started.
+    record_frames: AtomicU64,
+    /// Dry 48 kHz frames waiting to be written to the WAV.
+    record_ring: AudioRing,
     ring: AudioRing,
     status: Mutex<Status>,
     status_rev: AtomicU64,
@@ -144,6 +165,9 @@ impl Shared {
             cleanup: AtomicU8::new(Cleanup::Standard as u8),
             tone_frames: AtomicU32::new(0),
             underruns: AtomicU64::new(0),
+            record: AtomicU8::new(0),
+            record_frames: AtomicU64::new(0),
+            record_ring: AudioRing::new(RATE as usize * 2),
             ring: AudioRing::new(RATE as usize * 2),
             status: Mutex::new(Status::default()),
             status_rev: AtomicU64::new(0),
@@ -209,6 +233,21 @@ impl AudioHandle {
         let _ = self.commands.send(Command::Enumerate);
     }
 
+    /// Starts writing the raw microphone to a dataset clip.
+    pub fn record(&self, category: RecordCategory) {
+        let _ = self.commands.send(Command::Record(category));
+    }
+
+    /// Finishes the active clip (no-op when idle).
+    pub fn stop_record(&self) {
+        let _ = self.commands.send(Command::StopRecord);
+    }
+
+    /// Length of the clip being recorded, in seconds.
+    pub fn recording_seconds(&self) -> f32 {
+        self.shared.record_frames.load(Ordering::Relaxed) as f32 / RATE as f32
+    }
+
     /// Latest engine snapshot.
     pub fn status(&self) -> Status {
         self.shared.lock().clone()
@@ -261,12 +300,14 @@ fn control_loop(
     let mut last_flush = std::time::Instant::now();
     let mut last_under = 0u64;
     let mut last_drop = 0u64;
+    let mut recording: Option<recorder::Recording> = None;
 
     loop {
         let mut shutdown = false;
         loop {
             match receiver.try_recv() {
                 Ok(Command::Start(config)) => {
+                    finish_recording(&mut recording, &shared);
                     drop(streams.take());
                     streams = start_streams(&shared, config);
                     if let Some(live) = &streams {
@@ -274,6 +315,7 @@ fn control_loop(
                     }
                 }
                 Ok(Command::Stop) => {
+                    finish_recording(&mut recording, &shared);
                     drop(streams.take());
                     publish_stopped(&shared);
                 }
@@ -281,6 +323,24 @@ fn control_loop(
                     shared.tone_frames.store(RATE, Ordering::Relaxed);
                 }
                 Ok(Command::Enumerate) => refresh(&shared),
+                Ok(Command::Record(category)) => {
+                    finish_recording(&mut recording, &shared);
+                    if streams.is_none() {
+                        note_error(&shared, "start audio before recording");
+                    } else {
+                        shared.record_ring.clear();
+                        shared.record_frames.store(0, Ordering::Relaxed);
+                        match recorder::Recording::start(category) {
+                            Ok(open) => {
+                                shared.record.store(category as u8, Ordering::Relaxed);
+                                set_record_status(&shared, Some(category));
+                                recording = Some(open);
+                            }
+                            Err(error) => note_error(&shared, &format!("recording: {error}")),
+                        }
+                    }
+                }
+                Ok(Command::StopRecord) => finish_recording(&mut recording, &shared),
                 Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => {
                     shutdown = true;
                     break;
@@ -289,6 +349,7 @@ fn control_loop(
             }
         }
         if shutdown {
+            finish_recording(&mut recording, &shared);
             break;
         }
 
@@ -299,17 +360,24 @@ fn control_loop(
                     windows::Win32::System::Threading::WaitForMultipleObjects(&handles, false, 50)
                 };
                 if wait == windows::Win32::Foundation::WAIT_FAILED {
+                    finish_recording(&mut recording, &shared);
                     drop(streams.take());
                     publish_error(&shared, "audio endpoint wait failed");
                     continue;
                 }
                 if let Err(error) = live.pump(&shared) {
                     let config = live.config.clone();
+                    finish_recording(&mut recording, &shared);
                     drop(streams.take());
                     publish(&shared, &config, Some(error));
                 }
             }
             None => std::thread::sleep(Duration::from_millis(20)),
+        }
+
+        drain_recording(&mut recording, &shared);
+        if recording.as_ref().is_some_and(|rec| rec.is_full()) {
+            finish_recording(&mut recording, &shared);
         }
 
         if last_flush.elapsed() >= Duration::from_secs(1) {
@@ -497,6 +565,12 @@ fn publish(shared: &Arc<Shared>, config: &StartConfig, error: Option<AudioError>
     status.opened_output = status
         .running
         .then(|| config.output.clone().unwrap_or_else(|| "System default".into()));
+    status.model = status.running.then(|| {
+        config
+            .model
+            .clone()
+            .unwrap_or_else(|| noisejd_model::BUILTIN_ID.to_string())
+    });
     drop(status);
     shared.status_rev.fetch_add(1, Ordering::Relaxed);
 }
@@ -507,6 +581,57 @@ fn cleanup_from_u8(value: u8) -> Cleanup {
         2 => Cleanup::Strong,
         _ => Cleanup::Standard,
     }
+}
+
+/// Writes everything the pump has buffered so far (100 ms batches).
+fn drain_recording(recording: &mut Option<recorder::Recording>, shared: &Arc<Shared>) {
+    let Some(rec) = recording.as_mut() else {
+        return;
+    };
+    let mut buf = [0.0f32; recorder::FLUSH_SAMPLES];
+    loop {
+        let count = shared.record_ring.pop(&mut buf);
+        if count == 0 {
+            break;
+        }
+        if rec.push(&buf[..count]).is_err() {
+            break;
+        }
+    }
+}
+
+/// Finalises the clip, including the tail still in the ring.
+fn finish_recording(recording: &mut Option<recorder::Recording>, shared: &Arc<Shared>) {
+    let Some(mut rec) = recording.take() else {
+        return;
+    };
+    shared.record.store(0, Ordering::Relaxed);
+    let mut buf = [0.0f32; recorder::FLUSH_SAMPLES];
+    loop {
+        let count = shared.record_ring.pop(&mut buf);
+        if count == 0 {
+            break;
+        }
+        if rec.push(&buf[..count]).is_err() {
+            break;
+        }
+    }
+    set_record_status(shared, None);
+    let _ = rec.finish();
+}
+
+fn set_record_status(shared: &Shared, category: Option<RecordCategory>) {
+    let mut status = shared.lock();
+    status.recording = category;
+    drop(status);
+    shared.status_rev.fetch_add(1, Ordering::Relaxed);
+}
+
+fn note_error(shared: &Shared, message: &str) {
+    let mut status = shared.lock();
+    status.error = Some(message.to_string());
+    drop(status);
+    shared.status_rev.fetch_add(1, Ordering::Relaxed);
 }
 
 mod backend {
@@ -1092,6 +1217,8 @@ mod backend {
 
     pub fn open(shared: &Arc<Shared>, config: &StartConfig) -> Result<Streams, AudioError> {
         com_init();
+        let model = noisejd_model::resolve(config.model.as_deref())
+            .map_err(|error| AudioError::Model(error.to_string()))?;
         let enumerator = enumerator().map_err(|_| AudioError::Device("device enumerator".into()))?;
         let buffer_hns = (config.buffer() as i64 * 10_000_000) / RATE as i64;
         let capture = CaptureEndpoint::open(&enumerator, config.input.as_deref(), buffer_hns)?;
@@ -1107,6 +1234,7 @@ mod backend {
             capture.mix.channels,
             shared.bypass.load(Ordering::Relaxed),
             cleanup_from_u8(shared.cleanup.load(Ordering::Relaxed)),
+            model,
         );
         let render_state = RenderState::new(render.mix.rate, render.mix.channels);
         let summary = format!(
@@ -1144,13 +1272,19 @@ mod backend {
     }
 
     impl CaptureState {
-        fn new(device_rate: u32, _channels: usize, bypass: bool, cleanup: Cleanup) -> Self {
+        fn new(
+            device_rate: u32,
+            _channels: usize,
+            bypass: bool,
+            cleanup: Cleanup,
+            model: noisejd_model::Loaded,
+        ) -> Self {
             let resampler = if device_rate == RATE {
                 None
             } else {
                 Some(Resampler::new(device_rate, RATE).with_antialias())
             };
-            let mut denoiser = Denoiser::new(cleanup);
+            let mut denoiser = Denoiser::with_model(model, cleanup);
             denoiser.set_bypass(bypass);
             Self {
                 resampled: Vec::new(),
@@ -1205,6 +1339,10 @@ mod backend {
                 frame.copy_from_slice(&pending[start..start + FRAME]);
                 *pending_pos += FRAME;
                 let dry = *frame;
+                if shared.record.load(Ordering::Relaxed) != 0 {
+                    shared.record_ring.push(&dry);
+                    shared.record_frames.fetch_add(FRAME as u64, Ordering::Relaxed);
+                }
                 let mut wet = [0.0f32; FRAME];
                 denoiser.process(&dry, &mut wet);
                 diag.vad_sum += denoiser.last_vad() as f64;
