@@ -10,7 +10,9 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::ptr;
 
 use noisejd_core::{RecordCategory, Settings};
 use serde::{Deserialize, Serialize};
@@ -78,6 +80,36 @@ fn write_index_in(dir: &Path, all: &[ClipEntry]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let text = serde_json::to_string_pretty(all).map_err(|error| error.to_string())?;
     std::fs::write(dir.join("index.json"), text).map_err(|error| error.to_string())
+}
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn PlaySoundW(sound: *const u16, module: isize, flags: u32) -> i32;
+}
+
+const SND_ASYNC: u32 = 0x0001;
+const SND_NODEFAULT: u32 = 0x0002;
+const SND_FILENAME: u32 = 0x0002_0000;
+
+/// Plays a dataset clip asynchronously, stopping any clip already playing.
+pub fn play(file: &str) {
+    if Path::new(file).file_name().and_then(|name| name.to_str()) != Some(file) {
+        return;
+    }
+    let path = datasets_dir().join(file);
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: valid NUL-terminated path; sound card playback stays on winmm.
+    unsafe {
+        PlaySoundW(wide.as_ptr(), 0, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+/// Stops any clip started with [`play`].
+pub fn stop_playback() {
+    // SAFETY: null sound with no flags stops the active PlaySound playback.
+    unsafe {
+        PlaySoundW(ptr::null(), 0, 0);
+    }
 }
 
 fn clips_in(dir: &Path) -> Vec<ClipEntry> {

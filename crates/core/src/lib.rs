@@ -81,8 +81,8 @@ pub struct Settings {
     /// Residual-noise removal strength.
     #[serde(default)]
     pub cleanup: Cleanup,
-    /// Mirrors the HKCU Run entry; the registry stays authoritative.
-    #[serde(default)]
+    /// Mirrors the HKCU Run entry; on by default for new installations.
+    #[serde(default = "default_start_with_windows")]
     pub start_with_windows: bool,
     /// Last window position in points (top-left).
     #[serde(default)]
@@ -96,6 +96,10 @@ fn default_buffer() -> u32 {
     480
 }
 
+fn default_start_with_windows() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -104,7 +108,7 @@ impl Default for Settings {
             input_device: None,
             buffer_samples: default_buffer(),
             cleanup: Cleanup::default(),
-            start_with_windows: false,
+            start_with_windows: true,
             window_pos: None,
             model: None,
         }
@@ -165,6 +169,7 @@ mod tests {
         assert_eq!(settings.buffer_samples, 480);
         assert!((settings.buffer_ms() - 10.0).abs() < 1e-6);
         assert!(!settings.bypass);
+        assert!(settings.start_with_windows);
         assert_eq!(settings.cleanup, Cleanup::Standard);
     }
 
