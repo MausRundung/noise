@@ -12,7 +12,7 @@ members = [
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-license = "MIT"
+license = "LicenseRef-Proprietary"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
